@@ -96,7 +96,7 @@ async def search_online_sources(payload: Dict[str, Any] = Body(...)):
             "genre": item.get("genre") or meta["genre"],
             "release_year": (
                 int(item["year"]) if item.get("year") and str(item["year"]).isdigit()
-                else (meta.get("release_year") or 1995)
+                else meta.get("release_year")
             ),
             "rating": meta["rating"],
             "rating_count": meta["rating_count"],
@@ -140,12 +140,21 @@ def import_game_to_vault(game: Dict[str, Any] = Body(...)):
 
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    game_id = game.get("id") or f"{game.get('platform', 'SNES').lower()}-{uuid.uuid4().hex[:6]}"
+
+    requested_id = str(game.get("id") or "").strip()
+    if requested_id:
+        cursor.execute("SELECT 1 FROM games WHERE id = ?", (requested_id,))
+        if cursor.fetchone():
+            conn.close()
+            raise HTTPException(status_code=409, detail=f"Game ID '{requested_id}' already exists in catalog.")
+        game_id = requested_id
+    else:
+        game_id = f"{game.get('platform', 'SNES').lower()}-{uuid.uuid4().hex[:8]}"
+
     screenshots_json = json.dumps(game.get("screenshots", []))
-    
+
     cursor.execute("""
-    INSERT OR REPLACE INTO games (
+    INSERT INTO games (
         id, title, slug, platform, platform_name, genre, release_year,
         developer, publisher, rating, rating_count, description,
         box_art_2d, box_art_3d, backdrop, trailer_url, screenshots,
@@ -158,7 +167,7 @@ def import_game_to_vault(game: Dict[str, Any] = Body(...)):
         game.get("platform", "SNES"),
         game.get("platform_name", game.get("platform", "SNES")),
         game.get("genre", "Retro"),
-        game.get("release_year", 1995),
+        game.get("release_year") or None,
         game.get("developer", "Unknown"),
         game.get("publisher", "Unknown"),
         game.get("rating", 0.0) or 0.0,
@@ -264,7 +273,7 @@ async def scan_local_collection():
                             0.0, 0, meta.get("description", "Locally archived ROM file."),
                             meta.get("box_art_2d", ""), meta.get("box_art_3d", ""),
                             meta.get("backdrop", ""), meta.get("trailer_url", ""),
-                            screenshots_json, f"file://{rom_file}", "", size_mb, rom_file.suffix, 0
+                            screenshots_json, "", "", size_mb, rom_file.suffix, 0
                         ))
 
                         # Also register in downloads as completed

@@ -7,9 +7,10 @@ from ...database import get_db_connection
 from .base import BaseSearchProvider
 from .json_torrent_provider import JsonTorrentApiProvider
 from .rss_torrent_provider import RssTorrentFeedProvider
+from .stremio_addon_provider import StremioAddonProvider
 from .torznab_provider import TorznabSearchProvider
 
-SUPPORTED_PROVIDER_TYPES = ("torznab", "json_torrent_api", "rss_torrent_feed")
+SUPPORTED_PROVIDER_TYPES = ("torznab", "json_torrent_api", "rss_torrent_feed", "stremio_rd_addon")
 
 
 def _parse_config(raw: Optional[str]) -> Dict[str, Any]:
@@ -75,6 +76,15 @@ def build_provider_instance(
             provider_id=provider_id,
             name=name,
             endpoint_url=endpoint_url,
+            config=cfg,
+            is_enabled=is_enabled,
+        )
+    if ptype == "stremio_rd_addon":
+        return StremioAddonProvider(
+            provider_id=provider_id,
+            name=name,
+            endpoint_url=endpoint_url,
+            api_key=api_key or "",
             config=cfg,
             is_enabled=is_enabled,
         )

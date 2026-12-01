@@ -1,52 +1,74 @@
 import React, { useState, useEffect } from 'react';
 import {
   Check, CheckCircle2, FolderOpen, HardDrive, Sparkles, Sliders,
-  ArrowRight, ArrowLeft, RefreshCw, X, Zap, Database, Disc, ExternalLink, Cloud
+  ArrowRight, ArrowLeft, RefreshCw, X, Zap, Database, Disc, ExternalLink,
+  Cloud, Globe, Key, Shield, Cpu, AlertCircle
 } from 'lucide-react';
 import {
   completeSetup, fetchStorageConfig, saveStorageConfig,
   applyQuickSetup, browseDirectory, revealStorageFolder,
-  fetchCloudTargets, saveCloudTargets
+  fetchCloudTargets, saveCloudTargets,
+  fetchRealDebridConfig, saveRealDebridConfig,
+  fetchTorrentMode, saveTorrentMode, fetchAllEmulators
 } from '../services/api';
+import { SUPPORTED_LANGUAGES } from '../i18n/translations';
+import { useI18n } from '../i18n/I18nContext';
 import { playClick, playVictorySound } from '../utils/soundEffects';
 
 export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, initialStep = 1, totalGames = 0 }) {
+  const { languagePref, setLanguagePref, t } = useI18n();
   const [currentStep, setCurrentStep] = useState(initialStep || 1);
-  const totalSteps = 2;
+  const totalSteps = 4;
 
   useEffect(() => {
     if (initialStep) {
-      setCurrentStep(initialStep <= 2 ? initialStep : 1);
+      setCurrentStep(initialStep <= totalSteps ? initialStep : 1);
     }
   }, [initialStep]);
 
   const [storageConfig, setStorageConfig] = useState(null);
-  const [storageMode, setStorageMode] = useState('quick'); // 'quick' | 'custom'
+  const [storageMode, setStorageMode] = useState('quick');
   const [cloudTargets, setCloudTargets] = useState({ default_target: 'local', targets: [] });
   const [customPaths, setCustomPaths] = useState({
-    dir_roms: '/Volumes/ROMS',
-    dir_app_data: '/Volumes/ROMS/OmniVault-Data'
+    dir_roms: '~/OmniVault/ROMs',
+    dir_app_data: '~/OmniVault/OmniVault-Data'
   });
   const [savingStorage, setSavingStorage] = useState(false);
   const [storageFeedback, setStorageFeedback] = useState(null);
   const [browsingField, setBrowsingField] = useState(null);
+
+  // Step 3: Real-Debrid & Torrent Policy
+  const [rdStatus, setRdStatus] = useState(null);
+  const [rdKeyInput, setRdKeyInput] = useState('');
+  const [savingRd, setSavingRd] = useState(false);
+  const [rdMsg, setRdMsg] = useState(null);
+  const [torrentMode, setTorrentMode] = useState('p2p');
+
+  // Step 4: Emulators Summary
+  const [emulatorsInfo, setEmulatorsInfo] = useState({ emulators: [], installed_count: 0, nxnative: null });
+
   const [isFinishing, setIsFinishing] = useState(false);
+  const [wizardError, setWizardError] = useState(null);
 
   const loadData = async () => {
     try {
-      const [storageRes, cloudRes] = await Promise.all([
+      const [storageRes, cloudRes, rdRes, torRes, emuRes] = await Promise.all([
         fetchStorageConfig().catch(() => null),
         fetchCloudTargets().catch(() => null),
+        fetchRealDebridConfig().catch(() => null),
+        fetchTorrentMode().catch(() => null),
+        fetchAllEmulators().catch(() => null),
       ]);
-      if (cloudRes) {
-        setCloudTargets(cloudRes);
-      }
+      if (cloudRes) setCloudTargets(cloudRes);
+      if (rdRes) setRdStatus(rdRes);
+      if (torRes?.torrent_mode) setTorrentMode(torRes.torrent_mode);
+      if (emuRes) setEmulatorsInfo(emuRes);
       if (storageRes) {
         setStorageConfig(storageRes);
         setStorageMode(storageRes.mode || 'quick');
         setCustomPaths({
-          dir_roms: storageRes.directories?.roms?.path || storageRes.quick_defaults?.dir_roms || '/Volumes/ROMS',
-          dir_app_data: storageRes.directories?.app_data?.path || storageRes.quick_defaults?.dir_app_data || '/Volumes/ROMS/OmniVault-Data'
+          dir_roms: storageRes.directories?.roms?.path || storageRes.quick_defaults?.dir_roms || '~/OmniVault/ROMs',
+          dir_app_data: storageRes.directories?.app_data?.path || storageRes.quick_defaults?.dir_app_data || '~/OmniVault/OmniVault-Data'
         });
       }
     } catch (err) {
@@ -57,6 +79,7 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
   useEffect(() => {
     if (isOpen) {
       setCurrentStep(1);
+      setWizardError(null);
       loadData();
     }
   }, [isOpen]);
@@ -82,6 +105,7 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
   const handleApplyQuickSetup = async () => {
     playClick();
     setSavingStorage(true);
+    setWizardError(null);
     try {
       const res = await applyQuickSetup();
       playVictorySound();
@@ -94,7 +118,7 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
       setStorageFeedback('Quick Setup applied! Download and catalog folders are ready.');
       setTimeout(() => setStorageFeedback(null), 4000);
     } catch (err) {
-      alert(`Could not apply quick setup: ${err.message}`);
+      setWizardError(`Could not apply quick setup: ${err.message}`);
     } finally {
       setSavingStorage(false);
     }
@@ -103,6 +127,7 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
   const handleSaveCustomStorage = async () => {
     playClick();
     setSavingStorage(true);
+    setWizardError(null);
     try {
       const res = await saveStorageConfig({
         mode: 'custom',
@@ -115,7 +140,7 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
       setStorageFeedback('Custom download locations saved and verified!');
       setTimeout(() => setStorageFeedback(null), 4000);
     } catch (err) {
-      alert(`Failed to save custom paths: ${err.message}`);
+      setWizardError(`Failed to save custom paths: ${err.message}`);
     } finally {
       setSavingStorage(false);
     }
@@ -127,17 +152,45 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
     const sep = isWin ? '\\' : '/';
     const cleanVol = volPath.endsWith(sep) ? volPath.slice(0, -1) : volPath;
     setCustomPaths({
-      dir_roms: volPath === '/Volumes/ROMS' ? '/Volumes/ROMS' : `${cleanVol}${sep}ROMs`,
+      dir_roms: `${cleanVol}${sep}ROMs`,
       dir_app_data: `${cleanVol}${sep}OmniVault-Data`,
     });
+  };
+
+  const handleVerifyRealDebrid = async () => {
+    if (!rdKeyInput.trim()) return;
+    playClick();
+    setSavingRd(true);
+    setRdMsg(null);
+    try {
+      const saved = await saveRealDebridConfig({ api_key: rdKeyInput.trim(), enabled: true });
+      setRdStatus(saved);
+      setRdKeyInput('');
+      playVictorySound();
+      setRdMsg({ status: 'ok', text: `Verified ${saved.username || 'Account'} (${saved.account_type || 'Active'})` });
+    } catch (err) {
+      setRdMsg({ status: 'error', text: err.message });
+    } finally {
+      setSavingRd(false);
+    }
+  };
+
+  const handleSelectTorrentMode = async (mode) => {
+    playClick();
+    setTorrentMode(mode);
+    try {
+      await saveTorrentMode(mode);
+    } catch (err) {
+      setWizardError(err.message);
+    }
   };
 
   const handleFinishWizard = async () => {
     if (isFinishing) return;
     setIsFinishing(true);
-    playVictorySound();
+    setWizardError(null);
     try {
-      localStorage.setItem('omnivault_initial_setup_completed', 'true');
+      await saveTorrentMode(torrentMode);
       await completeSetup({
         storage_setup_mode: storageMode,
         storage: {
@@ -146,18 +199,27 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
           dir_app_data: customPaths.dir_app_data,
         }
       });
-    } catch (e) {
-      console.warn('Could not complete setup via API:', e);
-    } finally {
-      setIsFinishing(false);
+      localStorage.setItem('omnivault_initial_setup_completed', 'true');
+      playVictorySound();
       if (onFinish) onFinish();
       onClose();
+    } catch (e) {
+      setWizardError(`Could not save setup: ${e.message}`);
+    } finally {
+      setIsFinishing(false);
     }
   };
 
+  const stepsMeta = [
+    { num: 1, label: `1. ${t('wizard.langTitle')}` },
+    { num: 2, label: `2. ${t('wizard.storageTitle')}` },
+    { num: 3, label: `3. ${t('wizard.rdTitle')}` },
+    { num: 4, label: `4. ${t('wizard.emuTitle')}` },
+  ];
+
   return (
     <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-xl flex items-center justify-center p-2.5 sm:p-4 select-none">
-      <div className="relative w-full max-w-3xl h-[calc(100dvh-1.5rem)] sm:h-auto max-h-[820px] bg-slate-950/95 border border-cyan-500/30 rounded-3xl shadow-[0_0_50px_rgba(0,210,255,0.25)] flex flex-col overflow-hidden text-slate-200">
+      <div className="relative w-full max-w-3xl h-[calc(100dvh-1.5rem)] sm:h-auto max-h-[840px] bg-slate-950/95 border border-cyan-500/30 rounded-3xl shadow-[0_0_50px_rgba(0,210,255,0.25)] flex flex-col overflow-hidden text-slate-200">
 
         {/* Header */}
         <div className="px-4 sm:px-8 py-4 border-b border-white/10 bg-slate-900/60 flex items-center justify-between gap-3 shrink-0">
@@ -167,11 +229,11 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
               <div className="flex items-center gap-2">
                 <span className="font-display font-black text-xl text-white tracking-wider">OMNIVAULT</span>
                 <span className="text-[10px] font-bold uppercase tracking-widest px-2.5 py-0.5 rounded-full bg-cyan-950 text-cyan-400 border border-cyan-800">
-                  Quick Setup
+                  {t('wizard.title')}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 font-mono">
-                ROM Finder & Download Manager • Step {currentStep} of {totalSteps}
+                {t('wizard.stepOf', { step: currentStep, total: totalSteps })}
               </p>
             </div>
           </div>
@@ -186,11 +248,8 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
         </div>
 
         {/* Stepper */}
-        <div className="px-8 py-3 bg-black/40 border-b border-white/5 flex items-center gap-3">
-          {[
-            { num: 1, label: '1. Download & Storage Folders' },
-            { num: 2, label: '2. Ready to Find & Download' }
-          ].map((s) => (
+        <div className="px-6 py-3 bg-black/40 border-b border-white/5 flex items-center gap-2 flex-wrap">
+          {stepsMeta.map((s) => (
             <div
               key={s.num}
               onClick={() => { playClick(); setCurrentStep(s.num); }}
@@ -208,9 +267,56 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
           ))}
         </div>
 
+        {wizardError && (
+          <div className="mx-6 mt-4 p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{wizardError}</span>
+          </div>
+        )}
+
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 sm:p-8 space-y-6">
           {currentStep === 1 && (
+            <div className="space-y-5 animate-fadeIn">
+              <div className="p-5 rounded-2xl bg-gradient-to-r from-cyan-950/40 via-blue-950/20 to-slate-900 border border-cyan-500/30 space-y-3">
+                <div className="flex items-start gap-3.5">
+                  <Globe className="w-7 h-7 text-cyan-400 shrink-0 mt-0.5" />
+                  <div>
+                    <h2 className="text-base font-black text-white">{t('wizard.langTitle')}</h2>
+                    <p className="text-xs text-slate-300 mt-1 leading-relaxed">{t('wizard.langDesc')}</p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2">
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <button
+                      key={lang.code}
+                      type="button"
+                      onClick={() => { playClick(); setLanguagePref(lang.code); }}
+                      className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                        languagePref === lang.code
+                          ? 'bg-cyan-500 text-black border-cyan-400 shadow-glow-cyan'
+                          : 'bg-slate-900/80 text-slate-300 border-white/10 hover:border-cyan-500/40'
+                      }`}
+                    >
+                      {lang.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-slate-900/70 border border-white/10 text-xs text-slate-300 space-y-1.5">
+                <div className="font-bold text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-cyan-400" />
+                  <span>Bring Your Own Sources (BYOS) Ready</span>
+                </div>
+                <p>
+                  OmniVault pairs a local multi-system preservation catalog with your own direct mirror sites, Real-Debrid account, Torznab/Stremio indexers, and zero-disk cloud streaming.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {currentStep === 2 && (
             <div className="space-y-5 animate-fadeIn">
               <div className="p-5 rounded-2xl bg-gradient-to-r from-cyan-950/40 via-blue-950/20 to-slate-900 border border-cyan-500/30">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -434,7 +540,6 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
                 </div>
               )}
 
-              {/* Cloud Drive Quick Destination Picker */}
               {cloudTargets.targets?.some((t) => t.available) && (
                 <div className="p-4 rounded-2xl bg-sky-950/20 border border-sky-500/30 space-y-2.5">
                   <div className="flex items-center justify-between flex-wrap gap-2">
@@ -478,31 +583,140 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
             </div>
           )}
 
-          {currentStep === 2 && (
-            <div className="space-y-5 animate-fadeIn py-4 text-center max-w-lg mx-auto">
-              <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-cyan-500/20 to-emerald-500/20 border border-cyan-400/40 flex items-center justify-center mx-auto shadow-glow-cyan">
-                <Sparkles className="w-8 h-8 text-cyan-400" />
+          {currentStep === 3 && (
+            <div className="space-y-5 animate-fadeIn">
+              <div className="p-5 rounded-2xl bg-slate-900/80 border border-cyan-500/30 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <Key className="w-5 h-5 text-cyan-400" />
+                    <div>
+                      <h3 className="text-sm font-black text-white">Real-Debrid Account (Optional)</h3>
+                      <p className="text-[11px] text-slate-400">
+                        Unlock high-speed hosters and cached debrid torrents without P2P swarms.
+                      </p>
+                    </div>
+                  </div>
+                  {rdStatus?.verified && (
+                    <span className="px-2.5 py-1 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
+                      Connected ({rdStatus.username || rdStatus.account_type})
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    value={rdKeyInput}
+                    onChange={(e) => setRdKeyInput(e.target.value)}
+                    placeholder={rdStatus?.has_key ? `Token saved (${rdStatus.masked_key}) — paste new key to replace` : 'Paste Real-Debrid API Token (optional)...'}
+                    className="flex-1 px-3 py-2 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white focus:outline-none focus:border-cyan-400"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingRd || !rdKeyInput.trim()}
+                    onClick={handleVerifyRealDebrid}
+                    className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black font-bold text-xs disabled:opacity-40 cursor-pointer"
+                  >
+                    {savingRd ? 'Verifying...' : 'Verify & Save'}
+                  </button>
+                </div>
+
+                {rdMsg && (
+                  <div className={`text-xs px-3 py-2 rounded-xl border ${rdMsg.status === 'ok' ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300' : 'bg-rose-950/60 border-rose-500/40 text-rose-300'}`}>
+                    {rdMsg.text}
+                  </div>
+                )}
               </div>
-              <h2 className="text-2xl font-black text-white font-display">
-                Ready to Find & Download ROMs
-              </h2>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                {totalGames > 0
-                  ? `Your ${totalGames.toLocaleString()}-title catalog, multi-source mirror finder, sequential download queue, checksum verifier, and CHD/RVZ compressor are ready.`
-                  : 'Your catalog, multi-source mirror finder, sequential download queue, checksum verifier, and CHD/RVZ compressor are ready.'}
-              </p>
+
+              <div className="p-5 rounded-2xl bg-slate-900/80 border border-white/10 space-y-3">
+                <div className="flex items-center gap-2.5">
+                  <Shield className="w-5 h-5 text-amber-400" />
+                  <div>
+                    <h3 className="text-sm font-black text-white">{t('settings.torrentMode')}</h3>
+                    <p className="text-[11px] text-slate-400">
+                      Control whether OmniVault uses direct P2P BitTorrent (`aria2c`), Real-Debrid cached torrents only, or disables torrents entirely.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {[
+                    { id: 'off', title: 'Off', desc: 'Direct HTTP mirrors only (never shows or downloads torrents).' },
+                    { id: 'rd_only', title: 'Real-Debrid Only', desc: 'Allows magnets only via Real-Debrid HTTPS cache (no P2P).' },
+                    { id: 'p2p', title: 'P2P Allowed', desc: 'Uses Real-Debrid when active, with aria2c P2P fallback.' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => handleSelectTorrentMode(opt.id)}
+                      className={`p-3 rounded-xl text-left border transition-all cursor-pointer ${
+                        torrentMode === opt.id
+                          ? 'bg-cyan-950/60 border-cyan-400 text-white shadow-glow-cyan'
+                          : 'bg-black/40 border-white/10 text-slate-400 hover:border-white/25'
+                      }`}
+                    >
+                      <div className="text-xs font-black text-white">{opt.title}</div>
+                      <div className="text-[11px] text-slate-400 mt-1 leading-snug">{opt.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {currentStep === 4 && (
+            <div className="space-y-5 animate-fadeIn">
+              <div className="text-center space-y-2">
+                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-cyan-500/20 to-emerald-500/20 border border-cyan-400/40 flex items-center justify-center mx-auto shadow-glow-cyan">
+                  <Cpu className="w-6 h-6 text-cyan-400" />
+                </div>
+                <h2 className="text-xl font-black text-white font-display">
+                  {emulatorsInfo.installed_count > 0
+                    ? `${emulatorsInfo.installed_count} Installed Emulator${emulatorsInfo.installed_count === 1 ? '' : 's'} Detected`
+                    : 'Ready to Find & Play ROMs'}
+                </h2>
+                <p className="text-xs text-slate-400 max-w-lg mx-auto">
+                  Every game page shows official open-source emulator GitHub releases and 1-click launching for installed macOS apps.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto pr-1">
+                {(emulatorsInfo.emulators || []).slice(0, 8).map((emu) => (
+                  <div
+                    key={emu.id}
+                    className="p-3 rounded-xl bg-slate-900/80 border border-white/10 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-white truncate">{emu.name}</div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {emu.installed ? 'Installed in Applications' : (emu.platforms || []).slice(0, 4).join(', ')}
+                      </div>
+                    </div>
+                    <a
+                      href={emu.github_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-white/10 text-[10px] font-bold shrink-0"
+                    >
+                      GitHub ↗
+                    </a>
+                  </div>
+                ))}
+              </div>
+
               <div className="p-4 rounded-2xl bg-slate-900/80 border border-white/10 text-left space-y-2 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Download Directory:</span>
                   <span className="font-mono text-emerald-300 truncate max-w-[260px]">{customPaths.dir_roms}</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">App Data Directory:</span>
-                  <span className="font-mono text-violet-300 truncate max-w-[260px]">{customPaths.dir_app_data}</span>
+                  <span className="text-slate-400">Torrent Download Policy:</span>
+                  <span className="font-mono text-amber-300 uppercase">{torrentMode}</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-400">Custom Indexers (BYOS):</span>
-                  <span className="text-cyan-300">Configurable anytime in Settings</span>
+                  <span className="text-slate-400">nxnative Switch Toolchain:</span>
+                  <span className="font-mono text-slate-300">
+                    {emulatorsInfo.nxnative?.supported ? 'Supported' : 'Requires macOS 26.6+ & Xcode 27.2+'}
+                  </span>
                 </div>
               </div>
             </div>
@@ -514,11 +728,11 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
           {currentStep > 1 ? (
             <button
               type="button"
-              onClick={() => { playClick(); setCurrentStep(1); }}
+              onClick={() => { playClick(); setCurrentStep((s) => Math.max(1, s - 1)); }}
               className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Back</span>
+              <span>{t('wizard.back')}</span>
             </button>
           ) : (
             <div />
@@ -527,10 +741,10 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
           {currentStep < totalSteps ? (
             <button
               type="button"
-              onClick={() => { playClick(); setCurrentStep(2); }}
+              onClick={() => { playClick(); setCurrentStep((s) => Math.min(totalSteps, s + 1)); }}
               className="flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-black font-black text-xs shadow-glow-cyan cursor-pointer"
             >
-              <span>Continue</span>
+              <span>{t('wizard.continue')}</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           ) : (
@@ -541,7 +755,7 @@ export default function InitialSetupWizardModal({ isOpen, onClose, onFinish, ini
               className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-400 to-cyan-500 hover:from-emerald-300 hover:to-cyan-400 text-black font-black text-xs shadow-glow-cyan cursor-pointer disabled:opacity-50"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>{isFinishing ? 'Saving...' : 'Start Finding ROMs'}</span>
+              <span>{isFinishing ? t('wizard.saving') : t('wizard.finish')}</span>
             </button>
           )}
         </div>

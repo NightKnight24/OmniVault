@@ -324,7 +324,13 @@ async def download_torrent_worker(
         seen_urls.add(magnet_or_torrent)
     try:
         from .realdebrid_service import is_realdebrid_active, resolve_magnet
-        if is_realdebrid_active() and magnet_or_torrent.startswith("magnet:"):
+        from .torrent_policy import check_torrent_download_allowed, get_torrent_mode
+        rd_active = is_realdebrid_active()
+        ok_tor, deny_msg = check_torrent_download_allowed(rd_active)
+        if not ok_tor:
+            raise ValueError(deny_msg)
+
+        if rd_active and magnet_or_torrent.startswith("magnet:"):
             rd_state = {
                 "status": "downloading",
                 "progress": 0.0,
@@ -354,6 +360,8 @@ async def download_torrent_worker(
                         tried_urls=seen_urls,
                         failover_depth=failover_depth + 1,
                     )
+        if get_torrent_mode() == "rd_only":
+            raise ValueError("Torrent Mode is set to Real-Debrid Only and this magnet is not cached on Real-Debrid — P2P download blocked.")
 
         if sys.platform == "win32":
             win_candidates = [
@@ -861,10 +869,14 @@ async def download_file_worker(
                             tried_urls=seen_urls,
                             failover_depth=failover_depth + 1,
                         )
-                    # 2. Try BitTorrent magnet mirror not already attempted
+                    # 2. Try BitTorrent magnet mirror not already attempted (if allowed by torrent policy)
+                    from .realdebrid_service import is_realdebrid_active
+                    from .torrent_policy import check_torrent_download_allowed
+                    ok_tor_failover, _ = check_torrent_download_allowed(is_realdebrid_active())
                     torrent_candidates = [
                         m for m in mirrors
-                        if m.get("direct_url")
+                        if ok_tor_failover
+                        and m.get("direct_url")
                         and m.get("direct_url") not in seen_urls
                         and (m.get("direct_url", "").startswith("magnet:") or m.get("direct_url", "").endswith(".torrent"))
                     ]
@@ -1146,17 +1158,16 @@ def recover_stalled_downloads():
         cursor.execute("SELECT * FROM downloads WHERE status IN ('downloading', 'queued')")
         rows = cursor.fetchall()
         for r in rows:
-            dest = r["destination_path"]
-            if dest and os.path.exists(dest) and os.path.isfile(dest) and os.path.getsize(dest) > 1024:
-                cursor.execute("UPDATE downloads SET status = 'completed', progress = 100.0, speed = '0 MB/s', eta = 'Complete' WHERE id = ?", (r["id"],))
-            else:
-                cursor.execute("""
-                    UPDATE downloads 
-                    SET status = 'error', 
-                        error_message = 'Session interrupted. Click to restart download.',
-                        speed = '0 MB/s'
-                    WHERE id = ?
-                """, (r["id"],))
+            cursor.execute(
+                """
+                UPDATE downloads
+                SET status = 'error',
+                    error_message = 'Session interrupted. Click to restart download.',
+                    speed = '0 MB/s'
+                WHERE id = ?
+                """,
+                (r["id"],),
+            )
         conn.commit()
         conn.close()
     except Exception as e:

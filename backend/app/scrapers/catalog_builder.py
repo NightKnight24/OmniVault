@@ -192,7 +192,7 @@ def populate_master_catalog(db_path: Path):
         "Super Mario 64", "The Legend of Zelda: Ocarina of Time", "Chrono Trigger",
         "Final Fantasy VII", "Metal Gear Solid", "Pokemon - Emerald", "Super Metroid",
         "Sonic The Hedgehog 2", "Castlevania: Symphony of the Night", "Super Mario World",
-        "Legend of Zelda: A Link to the Past", "Super Mario 64", "Mario Kart 64"
+        "Legend of Zelda: A Link to the Past", "Mario Kart 64"
     }
 
     # Fetch platform games lookup
@@ -232,5 +232,6 @@ def populate_master_catalog(db_path: Path):
 
 if __name__ == "__main__":
     import sys
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("../data/vault.db")
+    default_db = Path(__file__).resolve().parents[2] / "data" / "vault.db"
+    target = Path(sys.argv[1]) if len(sys.argv) > 1 else default_db
     populate_master_catalog(target)

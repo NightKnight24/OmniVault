@@ -4,13 +4,15 @@ import {
   Calendar, Building, Sparkles, Magnet, FolderOpen,
   ShieldCheck, Globe, Heart, Sliders,
   CheckCircle2, AlertCircle, Zap, RefreshCw, MessageSquare,
-  Edit3, Send, Link as LinkIcon, Play, Film, Lock, Unlock, Search, Cloud, HardDrive
+  Edit3, Send, Link as LinkIcon, Play, Film, Lock, Unlock, Search, Cloud, HardDrive, Cpu, ExternalLink
 } from 'lucide-react';
 import {
   fetchGameById, fetchSearchTemplates, rateGame, findWorkingMirror,
   getGameMirrors, getGameVideos, fetchGameReviews, submitGameReview,
-  setGameSource, revealLocalPath, enrichGameTheGamesDb, fetchCloudTargets
+  setGameSource, revealLocalPath, enrichGameTheGamesDb, fetchCloudTargets,
+  fetchEmulatorsForPlatform, launchRomInEmulator
 } from '../services/api';
+import { useI18n } from '../i18n/I18nContext';
 import { playClick, playFavoriteSound, playCoin } from '../utils/soundEffects';
 
 const formatModalSize = (mb) => {
@@ -32,6 +34,7 @@ export default function GameDetailModal({
   onOpenSettings,
   sourcesVersion = 0
 }) {
+  const { t } = useI18n();
   const dialogRef = useRef(null);
 
   const [modalTab, setModalTab] = useState(initialTab); // 'overview', 'sources'
@@ -66,10 +69,15 @@ export default function GameDetailModal({
   const [liveMirror, setLiveMirror] = useState(null);
   const [mirrorError, setMirrorError] = useState(null);
   const [romMirrors, setRomMirrors] = useState([]);
+  const [mirrorGroups, setMirrorGroups] = useState({ direct: [], rd_only: [], torrents: [] });
+  const [sourceGroupTab, setSourceGroupTab] = useState('all'); // 'all' | 'direct' | 'rd_only' | 'torrents'
+  const [torrentMode, setTorrentMode] = useState('p2p');
   const [mirrorBundles, setMirrorBundles] = useState([]);
   const [loadingMirrors, setLoadingMirrors] = useState(false);
   const [realdebridActive, setRealdebridActive] = useState(false);
   const [rdUnlockedCount, setRdUnlockedCount] = useState(0);
+  const [emulatorsInfo, setEmulatorsInfo] = useState({ emulators: [], nxnative: null });
+  const [launchingEmu, setLaunchingEmu] = useState(null);
 
   // Trailer & Gameplay Videos State
   const [gameVideos, setGameVideos] = useState({ trailer: null, gameplay: null });
@@ -302,8 +310,16 @@ export default function GameDetailModal({
       })
       .catch(() => {});
     setRomMirrors([]);
+    setMirrorGroups({ direct: [], rd_only: [], torrents: [] });
+    setSourceGroupTab('all');
     setMirrorBundles([]);
+    setEmulatorsInfo({ emulators: [], nxnative: null });
     setLoadingMirrors(true);
+    fetchEmulatorsForPlatform(game.platform)
+      .then((eres) => {
+        if (!cancelled && eres) setEmulatorsInfo(eres);
+      })
+      .catch(() => {});
     getGameMirrors(game.id)
       .then(res => {
         if (cancelled) return;
@@ -311,6 +327,8 @@ export default function GameDetailModal({
         setRdUnlockedCount(Number(res?.realdebrid_unlocked_count || 0));
         const list = res?.mirrors || res?.streams || [];
         setRomMirrors(list);
+        if (res?.source_groups) setMirrorGroups(res.source_groups);
+        if (res?.torrent_mode) setTorrentMode(res.torrent_mode);
         setMirrorBundles(res?.bundles || []);
         if (list.length > 0) {
           setLiveMirror(list[0]);
@@ -1104,10 +1122,13 @@ export default function GameDetailModal({
                       <div className="flex items-center gap-2 flex-wrap">
                         <Zap className="w-4 h-4 text-cyan-400 animate-pulse" />
                         <h4 className="text-xs font-black uppercase tracking-wider text-cyan-300">
-                          Verified ROM Mirrors &amp; Torrents
+                          {t('detail.downloadSources')}
                         </h4>
                         <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-950 text-cyan-400 border border-cyan-800">
                           {romMirrors.length} Download Sources
+                        </span>
+                        <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-slate-800 text-amber-300 border border-amber-500/30">
+                          Torrents: {torrentMode === 'off' ? 'Off' : torrentMode === 'rd_only' ? 'RD Only' : 'P2P'}
                         </span>
                         {realdebridActive ? (
                           <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 flex items-center gap-1">
@@ -1139,6 +1160,31 @@ export default function GameDetailModal({
                     <p className="text-[11px] text-slate-400">
                       Multi-source ROM discovery: Ranked by Real-Debrid priority (when enabled), measured CDN speed, and live torrent seeds/peers.
                     </p>
+
+                    {/* 3-List Source Category Tabs (§6.1 / §6.2) */}
+                    {romMirrors.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {[
+                          { id: 'all', label: `${t('detail.tabAll')} (${romMirrors.length})` },
+                          { id: 'direct', label: `${t('detail.tabDirect')} (${(mirrorGroups.direct || []).length})` },
+                          { id: 'rd_only', label: `${t('detail.tabRd')} (${(mirrorGroups.rd_only || []).length})` },
+                          { id: 'torrents', label: `${t('detail.tabTorrents')} (${(mirrorGroups.torrents || []).length})` },
+                        ].map((tab) => (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => setSourceGroupTab(tab.id)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                              sourceGroupTab === tab.id
+                                ? 'bg-cyan-500 text-black border-cyan-400'
+                                : 'bg-slate-950/70 text-slate-300 border-white/10 hover:border-cyan-500/40'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     {mirrorBundles.length > 0 && (
                       <div className="space-y-2 pb-1">
@@ -1182,7 +1228,7 @@ export default function GameDetailModal({
                     )}
 
                     <div className="space-y-2 max-h-56 overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-cyan-900">
-                      {romMirrors.map((mirror, idx) => (
+                      {(sourceGroupTab === 'all' ? romMirrors : (mirrorGroups[sourceGroupTab] || [])).map((mirror, idx) => (
                         <div
                           key={mirror.id || idx}
                           className="p-3 rounded-xl bg-slate-950/70 border border-white/5 hover:border-cyan-500/40 flex items-center justify-between gap-3 transition-all group"
@@ -1264,13 +1310,91 @@ export default function GameDetailModal({
                         </div>
                       ))}
 
-                      {romMirrors.length === 0 && !loadingMirrors && (
+                      {(sourceGroupTab === 'all' ? romMirrors : (mirrorGroups[sourceGroupTab] || [])).length === 0 && !loadingMirrors && (
                         <div className="p-3 text-center rounded-xl bg-slate-950/40 border border-white/5 text-xs text-slate-400">
-                          No direct downloadable ROM mirrors matched this exact game title yet. Click any source below to scrape directly in-app or attach a custom URL in the Web Sources tab.
+                          No mirrors in this category matched this exact game title yet. Try switching tabs above or click any source below to scrape directly in-app.
                         </div>
                       )}
                     </div>
                   </div>
+
+                  {/* RECOMMENDED EMULATORS, GITHUB RELEASES & 1-CLICK LAUNCHER (§6.4 / §6.5) */}
+                  {(emulatorsInfo.emulators || []).length > 0 && (
+                    <div className="mt-4 p-4 rounded-2xl bg-slate-900/75 border border-violet-500/30 space-y-3">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2">
+                          <Play className="w-4 h-4 text-violet-400" />
+                          <h4 className="text-xs font-black uppercase tracking-wider text-violet-300">
+                            {t('detail.emulatorsTitle')} ({game.platform})
+                          </h4>
+                        </div>
+                        {emulatorsInfo.nxnative && (
+                          <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                            emulatorsInfo.nxnative.supported
+                              ? 'bg-emerald-950/70 text-emerald-300 border-emerald-500/40'
+                              : 'bg-slate-950 text-slate-400 border-white/10'
+                          }`}>
+                            nxnative: {emulatorsInfo.nxnative.supported ? 'Ready' : `Needs macOS ${emulatorsInfo.nxnative.required_macos} & Xcode ${emulatorsInfo.nxnative.required_xcode}`}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {emulatorsInfo.emulators.map((emu) => {
+                          const localRom = downloadState?.destination_path || game.local_path;
+                          return (
+                            <div
+                              key={emu.id}
+                              className="p-3 rounded-xl bg-slate-950/70 border border-white/10 flex items-center justify-between gap-2.5"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-xs font-bold text-white truncate">{emu.name}</span>
+                                  {emu.installed && (
+                                    <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700/60">
+                                      Installed
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate mt-0.5">{emu.notes}</div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {emu.installed && localRom && (
+                                  <button
+                                    type="button"
+                                    disabled={launchingEmu === emu.id}
+                                    onClick={async () => {
+                                      playClick();
+                                      setLaunchingEmu(emu.id);
+                                      try {
+                                        await launchRomInEmulator(localRom, emu.app_path);
+                                      } catch (err) {
+                                        alert(err.message);
+                                      } finally {
+                                        setLaunchingEmu(null);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-violet-500 hover:bg-violet-400 text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    {launchingEmu === emu.id ? 'Opening...' : t('detail.launchEmulator')}
+                                  </button>
+                                )}
+                                <a
+                                  href={emu.github_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-white/10 text-[10px] font-bold flex items-center gap-1"
+                                >
+                                  <span>GitHub</span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </a>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {/* IN-APP COMMUNITY SOURCE SCRAPERS (ZERO EXTERNAL REDIRECTS) */}
                   <div className="mt-4 p-4 rounded-2xl bg-slate-900/60 border border-white/5 space-y-3">

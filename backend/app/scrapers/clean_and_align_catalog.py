@@ -131,12 +131,28 @@ def clean_database(db_path: Path, apply_changes: bool = False):
     conn.commit()
     print(f"-> Removed {deduped:,} duplicate game rows.")
 
-    # 3. Clean out dead Archive.org direct URLs (preserving valid user magnet links)
-    print("-> Clearing legacy Archive.org direct URLs...")
-    cur.execute("UPDATE games SET direct_download_url = NULL WHERE direct_download_url LIKE '%archive.org%'")
-    cleaned_archive_urls = cur.rowcount
-    conn.commit()
-    print(f"-> Cleared {cleaned_archive_urls:,} legacy Archive.org URLs.")
+    # 3. Probe legacy Archive.org direct URLs with HTTP HEAD and clear only dead ones
+    print("-> Auditing legacy Archive.org direct URLs (strict TLS HEAD check)...")
+    cur.execute("SELECT DISTINCT direct_download_url FROM games WHERE direct_download_url LIKE '%archive.org%'")
+    arch_urls = [r[0] for r in cur.fetchall() if r[0]]
+    dead_arch_urls = []
+    if arch_urls:
+        import httpx
+        with httpx.Client(timeout=5.0, follow_redirects=True) as client:
+            for u in arch_urls:
+                try:
+                    resp = client.head(u)
+                    if resp.status_code >= 400:
+                        dead_arch_urls.append(u)
+                except Exception:
+                    dead_arch_urls.append(u)
+        if dead_arch_urls:
+            cur.executemany(
+                "UPDATE games SET direct_download_url = NULL WHERE direct_download_url = ?",
+                [(u,) for u in dead_arch_urls],
+            )
+            conn.commit()
+    print(f"-> Checked {len(arch_urls):,} distinct Archive.org URLs; cleared {len(dead_arch_urls):,} dead links.")
 
     # 4. Standardize platform display names
     print("-> Standardizing platform display names across all consoles...")

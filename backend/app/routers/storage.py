@@ -52,8 +52,7 @@ def update_storage_configuration(payload: Dict[str, Any] = Body(...)):
 @router.post("/quick-setup")
 def apply_quick_setup():
     """
-    1-Click Quick Setup: Intelligently selects recommended defaults based on
-    mounted portable drive (/Volumes/ROMS) or internal storage and creates all folders.
+    1-Click Quick Setup: Intelligently selects recommended defaults for local or mounted external storage and creates all folders.
     """
     try:
         defaults = get_quick_setup_defaults()

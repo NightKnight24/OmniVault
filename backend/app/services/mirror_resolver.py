@@ -17,7 +17,8 @@ from .realdebrid_service import (
     is_hoster_url,
     is_realdebrid_active,
 )
-from .url_validation import validate_url
+from .torrent_policy import get_torrent_mode
+from .url_validation import make_ssrf_redirect_hook, validate_url
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1215,7 +1216,11 @@ class MirrorResolver:
     ) -> Dict[str, Any]:
         start = time.time()
         try:
-            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(
+                timeout=6.0,
+                follow_redirects=True,
+                event_hooks={"response": [make_ssrf_redirect_hook(allow_loopback=False)]},
+            ) as client:
                 resp = await client.get(url, headers={"User-Agent": USER_AGENT})
                 latency = round((time.time() - start) * 1000)
                 is_ok = 200 <= resp.status_code < 400
@@ -1297,7 +1302,12 @@ class MirrorResolver:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
         try:
-            async with httpx.AsyncClient(timeout=9.0, follow_redirects=True, headers=browser_headers) as client:
+            async with httpx.AsyncClient(
+                timeout=9.0,
+                follow_redirects=True,
+                headers=browser_headers,
+                event_hooks={"response": [make_ssrf_redirect_hook(allow_loopback=False)]},
+            ) as client:
                 def _collect_scored_candidates(doc_soup: BeautifulSoup) -> List[Tuple[float, int, str, str]]:
                     anchors = doc_soup.select(link_selector) if link_selector else doc_soup.find_all("a", href=True)
                     collected: List[Tuple[float, int, str, str]] = []
@@ -1438,8 +1448,15 @@ class MirrorResolver:
                                         sub_candidates.append((prio, sub_href, s_txt))
 
                                 sub_candidates.sort(key=lambda x: x[0])
-                                if sub_candidates:
-                                    top_subs = sub_candidates[:4]
+                                valid_subs = []
+                                for pr, u, lbl in sub_candidates:
+                                    try:
+                                        safe_u = validate_url(u, allow_loopback=False)
+                                        valid_subs.append((pr, safe_u, lbl))
+                                    except ValueError:
+                                        continue
+                                if valid_subs:
+                                    top_subs = valid_subs[:4]
                                     sub_resps = await asyncio.gather(
                                         *[client.get(u, headers={"Referer": post_url}, timeout=6.0) for _, u, _ in top_subs],
                                         return_exceptions=True,
@@ -1474,6 +1491,10 @@ class MirrorResolver:
                                                 if root_host and root_host not in h2_href.lower():
                                                     continue
                                                 if re.search(subpage_link_regex, h2_href, re.IGNORECASE):
+                                                    try:
+                                                        h2_href = validate_url(h2_href, allow_loopback=False)
+                                                    except ValueError:
+                                                        continue
                                                     visited_sub.add(h2_href)
                                                     hop2_queue.append((h2_href, sub_url))
                                                     if len(hop2_queue) >= 4:
@@ -2284,6 +2305,7 @@ class MirrorResolver:
         source_prio_map = {s["id"]: int(s.get("priority", 50)) for s in sources}
 
         rd_active = is_realdebrid_active()
+        torrent_mode = get_torrent_mode()
         tasks = []
         for src in sources:
             if src.get("adapter") == "directory_link":
@@ -2295,7 +2317,9 @@ class MirrorResolver:
             for prov in get_active_provider_instances():
                 if target_source_id and prov.provider_id != target_source_id:
                     continue
-                if prov.provider_type in ("torznab", "torrent", "json_torrent_api", "rss_torrent_feed"):
+                if prov.provider_type == "stremio_rd_addon":
+                    tasks.append(prov.search(query, platform, limit=12))
+                elif prov.provider_type in ("torznab", "torrent", "json_torrent_api", "rss_torrent_feed") and torrent_mode != "off":
                     tasks.append(prov.search(query, platform, limit=10))
         except Exception as te:
             print(f"[Provider search error]: {te}")
@@ -2338,6 +2362,8 @@ class MirrorResolver:
                     continue
 
                 is_torrent = "magnet:" in str(d_url) or str(d_url).lower().endswith(".torrent")
+                if is_torrent and torrent_mode == "off":
+                    continue
                 is_hoster = is_hoster_url(str(d_url))
                 is_direct = bool(item.get("is_direct_downloadable", True))
                 is_realdebrid = False
@@ -2407,6 +2433,10 @@ class MirrorResolver:
                         badge = f"⚡ REAL-DEBRID • {fmt} ({seeders}S / {peers}P)" if (seeders or peers) else f"⚡ REAL-DEBRID • {fmt}"
                         quality = f"Real-Debrid Cached / P2P ({seeders} Seeds • {peers} Peers)"
                         badge_color = "cyan"
+                    elif torrent_mode == "rd_only":
+                        badge = f"🔒 RD ONLY • {fmt}"
+                        quality = "Real-Debrid Required (Torrent Mode: RD Only)"
+                        badge_color = "amber"
                     else:
                         badge = f"🧲 {fmt} ({seeders}S / {peers}P)" if (seeders or peers) else "🧲 P2P TORRENT"
                         quality = f"P2P Torrent ({seeders} Seeds • {peers} Peers)"
@@ -2420,7 +2450,8 @@ class MirrorResolver:
                     if "Real-Debrid" not in quality:
                         quality = f"{quality} • Real-Debrid"
 
-                is_downloadable = bool(is_direct or is_realdebrid or is_torrent)
+                rd_locked_torrent = bool(is_torrent and torrent_mode == "rd_only" and not rd_active)
+                is_downloadable = bool(is_direct or is_realdebrid or (is_torrent and not rd_locked_torrent))
                 part_num = item.get("part_number") or _extract_part_number(f"{cand_title} {cand_filename}", str(d_url))
                 role = item.get("release_role") or _infer_release_role(cand_title, src_name, cand_filename)
                 all_streams.append({
@@ -2436,7 +2467,7 @@ class MirrorResolver:
                     "file_size_mb": size_mb,
                     "is_direct": is_direct,
                     "is_realdebrid": is_realdebrid,
-                    "requires_realdebrid": bool(is_hoster and not rd_active and not is_torrent and not is_direct),
+                    "requires_realdebrid": bool((is_hoster and not rd_active and not is_torrent and not is_direct) or rd_locked_torrent),
                     "is_downloadable": is_downloadable,
                     "is_torrent": is_torrent,
                     "match_score": round(float(item.get("match_score") or match_score), 3),

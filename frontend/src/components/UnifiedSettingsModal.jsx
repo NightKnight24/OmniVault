@@ -17,8 +17,11 @@ import {
   browseDirectory, revealStorageFolder,
   fetchCloudTargets, saveCloudTargets, testCloudTarget,
   startCloudOAuth, openCloudSystemSignIn,
-  startCloudRcloneSignIn, fetchCloudRcloneStatus
+  startCloudRcloneSignIn, fetchCloudRcloneStatus,
+  fetchTorrentMode, saveTorrentMode
 } from '../services/api';
+import { SUPPORTED_LANGUAGES } from '../i18n/translations';
+import { useI18n } from '../i18n/I18nContext';
 import { playClick, playVictorySound } from '../utils/soundEffects';
 
 const TGDB_SYNC_PLATFORMS = [
@@ -60,9 +63,13 @@ export default function UnifiedSettingsModal({
   onCatalogUpdated,
 }) {
   // Tab state: 'storage' | 'torznab' | 'templates'
+  const { languagePref, setLanguagePref, t } = useI18n();
   const [activeTab, setActiveTab] = useState('storage');
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const [feedbackMsg, setFeedbackMsg] = useState(null);
+  const [torrentMode, setTorrentMode] = useState('p2p');
+  const [savingTorrentMode, setSavingTorrentMode] = useState(false);
 
   // Providers & Templates State
   const [providers, setProviders] = useState([]);
@@ -136,8 +143,8 @@ export default function UnifiedSettingsModal({
   const [storageConfig, setStorageConfig] = useState(null);
   const [storageMode, setStorageMode] = useState('quick'); // 'quick' | 'custom'
   const [customPaths, setCustomPaths] = useState({
-    dir_roms: '/Volumes/ROMS',
-    dir_app_data: '/Volumes/ROMS/OmniVault-Data'
+    dir_roms: '~/OmniVault/ROMs',
+    dir_app_data: '~/OmniVault/OmniVault-Data'
   });
   const [savingStorage, setSavingStorage] = useState(false);
   const [browsingField, setBrowsingField] = useState(null);
@@ -168,16 +175,31 @@ export default function UnifiedSettingsModal({
 
   const loadAllData = async () => {
     setLoading(true);
+    setLoadError(null);
+    let coreFailures = 0;
+    const track = (promise, fallback) =>
+      promise.catch((err) => {
+        coreFailures += 1;
+        console.warn('[Settings partial load error]:', err);
+        return fallback;
+      });
     try {
-      const [provRes, mirRes, tplRes, storageRes, rdRes, tgdbRes, cloudRes] = await Promise.all([
-        fetchProviders().catch(() => ({ providers: [] })),
-        fetchMirrorSources(false).catch(() => ({ sources: [] })),
-        fetchSearchTemplates().catch(() => ({ templates: [] })),
-        fetchStorageConfig().catch(() => null),
-        fetchRealDebridConfig().catch(() => null),
-        fetchTheGamesDbConfig().catch(() => null),
-        fetchCloudTargets().catch(() => null)
+      const [provRes, mirRes, tplRes, storageRes, rdRes, tgdbRes, cloudRes, torRes] = await Promise.all([
+        track(fetchProviders(), { providers: [] }),
+        track(fetchMirrorSources(false), { sources: [] }),
+        track(fetchSearchTemplates(), { templates: [] }),
+        track(fetchStorageConfig(), null),
+        track(fetchRealDebridConfig(), null),
+        track(fetchTheGamesDbConfig(), null),
+        track(fetchCloudTargets(), null),
+        track(fetchTorrentMode(), { torrent_mode: 'p2p' }),
       ]);
+      if (coreFailures >= 5) {
+        setLoadError(t('settings.loadError'));
+      }
+      if (torRes?.torrent_mode) {
+        setTorrentMode(torRes.torrent_mode);
+      }
 
       setProviders(provRes.providers || []);
       setMirrorSources(mirRes.sources || []);
@@ -206,7 +228,7 @@ export default function UnifiedSettingsModal({
       }
       if (rdRes) {
         setRdConfig(rdRes);
-        setRdEnabled(Boolean(rdRes.enabled || !rdRes.has_key));
+        setRdEnabled(Boolean(rdRes.enabled));
       }
       if (tgdbRes) {
         setTgdbConfig(tgdbRes);
@@ -216,12 +238,13 @@ export default function UnifiedSettingsModal({
         setStorageConfig(storageRes);
         setStorageMode(storageRes.mode || 'quick');
         setCustomPaths({
-          dir_roms: storageRes.directories?.roms?.path || storageRes.quick_defaults?.dir_roms || '/Volumes/ROMS',
-          dir_app_data: storageRes.directories?.app_data?.path || storageRes.quick_defaults?.dir_app_data || '/Volumes/ROMS/OmniVault-Data'
+          dir_roms: storageRes.directories?.roms?.path || storageRes.quick_defaults?.dir_roms || '~/OmniVault/ROMs',
+          dir_app_data: storageRes.directories?.app_data?.path || storageRes.quick_defaults?.dir_app_data || '~/OmniVault/OmniVault-Data'
         });
       }
     } catch (err) {
       console.error('[UnifiedSettingsModal Error]:', err);
+      setLoadError(t('settings.loadError'));
     } finally {
       setLoading(false);
     }
@@ -368,7 +391,19 @@ export default function UnifiedSettingsModal({
 
   useEffect(() => {
     if (!isOpen || !oauthWaitingId) return undefined;
+    let pollAttempts = 0;
+    const MAX_OAUTH_POLLS = 60;
     const poll = setInterval(async () => {
+      pollAttempts += 1;
+      if (pollAttempts > MAX_OAUTH_POLLS) {
+        const timedOutId = oauthWaitingId;
+        setOauthWaitingId(null);
+        setCloudTestResults((prev) => ({
+          ...prev,
+          [timedOutId]: { status: 'error', message: 'Sign-in timed out after 2 minutes. Please try again.' },
+        }));
+        return;
+      }
       try {
         const [res, rcloneSt] = await Promise.all([
           fetchCloudTargets(),
@@ -690,6 +725,11 @@ export default function UnifiedSettingsModal({
   const handleLoadPackFile = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      setPackStatus({ status: 'error', message: 'Source pack file exceeds 5 MB size limit.' });
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       setPackText(String(reader.result || ''));
@@ -1011,6 +1051,21 @@ export default function UnifiedSettingsModal({
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {loadError && (
+            <div className="p-3.5 rounded-2xl bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={loadAllData}
+                className="px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 font-bold cursor-pointer shrink-0"
+              >
+                {t('settings.retry')}
+              </button>
+            </div>
+          )}
           {loading ? (
             <div className="py-16 text-center text-xs text-slate-400">Loading settings...</div>
           ) : (
@@ -1018,6 +1073,27 @@ export default function UnifiedSettingsModal({
               {/* TAB 1: STORAGE & DOWNLOADS */}
               {activeTab === 'storage' && (
                 <div className="space-y-6 animate-fadeIn">
+                  {/* Interface Language & Appearance Preference */}
+                  <div className="p-4 rounded-2xl bg-slate-900/75 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-bold text-white flex items-center gap-2">
+                        <Globe className="w-4 h-4 text-cyan-400" />
+                        <span>{t('settings.language')}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Follows macOS/browser language or locks a preferred interface language.
+                      </p>
+                    </div>
+                    <select
+                      value={languagePref}
+                      onChange={(e) => setLanguagePref(e.target.value)}
+                      className="px-3 py-2 rounded-xl bg-slate-950 border border-white/15 text-xs text-white font-semibold focus:outline-none focus:border-cyan-400"
+                    >
+                      {SUPPORTED_LANGUAGES.map((lang) => (
+                        <option key={lang.code} value={lang.code}>{lang.label}</option>
+                      ))}
+                    </select>
+                  </div>
                   <div className="p-5 rounded-2xl bg-gradient-to-r from-cyan-950/40 via-blue-950/20 to-slate-900 border border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div>
                       <h4 className="text-sm font-black text-white flex items-center gap-2">
@@ -1940,6 +2016,58 @@ export default function UnifiedSettingsModal({
                     </div>
                   </div>
 
+                  {/* Torrent Policy Mode (§6.3) */}
+                  <div className="p-5 rounded-2xl bg-slate-900/80 border border-amber-500/30 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-amber-300 flex items-center gap-2">
+                          <ShieldCheck className="w-4 h-4 text-amber-400" />
+                          <span>{t('settings.torrentMode')}</span>
+                        </h4>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          Control whether magnet/torrent sources are disabled (`Off`), allowed only via Real-Debrid cache (`RD Only`), or permitted over P2P (`P2P`).
+                        </p>
+                      </div>
+                      <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-700/60">
+                        {savingTorrentMode ? 'Saving...' : torrentMode}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {[
+                        { id: 'off', label: 'Off (Direct HTTP Only)' },
+                        { id: 'rd_only', label: 'Real-Debrid Only (No P2P)' },
+                        { id: 'p2p', label: 'P2P + Real-Debrid' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={savingTorrentMode}
+                          onClick={async () => {
+                            playClick();
+                            setSavingTorrentMode(true);
+                            try {
+                              const r = await saveTorrentMode(opt.id);
+                              setTorrentMode(r.torrent_mode);
+                              if (onSourcesChanged) onSourcesChanged();
+                              showToast(`Torrent mode set to ${opt.label}`);
+                            } catch (err) {
+                              alert(err.message);
+                            } finally {
+                              setSavingTorrentMode(false);
+                            }
+                          }}
+                          className={`px-3 py-2 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                            torrentMode === opt.id
+                              ? 'bg-amber-500 text-black border-amber-400 shadow-lg'
+                              : 'bg-slate-950/70 text-slate-300 border-white/10 hover:border-amber-500/40'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   {/* Real-Debrid Debrid Acceleration Card */}
                   <form onSubmit={handleSaveRealDebrid} className="p-5 rounded-2xl bg-gradient-to-br from-emerald-950/30 via-slate-900 to-slate-900 border border-emerald-500/30 space-y-3.5">
                     <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -2404,6 +2532,7 @@ export default function UnifiedSettingsModal({
                             className="w-full bg-slate-950 border border-white/15 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-cyan-400 font-mono"
                           >
                             <option value="torznab">torznab (Prowlarr/Jackett)</option>
+                            <option value="stremio_rd_addon">stremio_rd_addon (Debrid/Stremio JSON)</option>
                             <option value="json_torrent_api">json_torrent_api (JSON Feed)</option>
                             <option value="rss_torrent_feed">rss_torrent_feed (RSS XML)</option>
                           </select>

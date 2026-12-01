@@ -49,9 +49,9 @@ async def list_sources(ping: bool = Query(True)):
             data["latency_ms"] = h.get("latency_ms", 0)
             data["http_code"] = h.get("http_code", 200)
         else:
-            data["status"] = "configured" if s_info.get("is_enabled") else "disabled"
+            data["status"] = "untested" if s_info.get("is_enabled") else "disabled"
             data["latency_ms"] = 0
-            data["http_code"] = 200
+            data["http_code"] = None
         sources_data.append(data)
     return {"sources": sources_data}
 
@@ -295,6 +295,11 @@ async def import_and_download(payload: Dict[str, Any] = Body(...)):
         raise HTTPException(status_code=400, detail=str(exc))
 
     is_torrent = direct_url.startswith("magnet:") or direct_url.lower().endswith(".torrent")
+    if is_torrent:
+        from ..services.torrent_policy import check_torrent_download_allowed
+        ok_tor, deny_msg = check_torrent_download_allowed(is_realdebrid_active())
+        if not ok_tor:
+            raise HTTPException(status_code=400, detail=deny_msg)
     if not is_torrent and is_hoster_url(direct_url) and not is_realdebrid_active():
         raise HTTPException(
             status_code=400,

@@ -130,12 +130,9 @@ def get_detected_volumes() -> List[Dict[str, Any]]:
 
 def get_quick_setup_defaults() -> Dict[str, Any]:
     """
-    Intelligently pre-picks the optimal locations for ROMs & App Data:
+    Picks default locations for ROMs & App Data:
     On Windows: C:\\OmniVault (ROMs, OmniVault-Data)
-    On macOS:
-    1. Prefer /Volumes/ROMS if mounted & writable
-    2. Fallback to /Volumes/GAMES
-    3. Fallback to ~/OmniVault on internal drive
+    On macOS: ~/OmniVault (ROMs, OmniVault-Data) on user's home drive (external volumes stay selectable in UI).
     """
     if sys.platform == "win32":
         root = Path("C:/OmniVault")
@@ -146,29 +143,11 @@ def get_quick_setup_defaults() -> Dict[str, Any]:
             "dir_app_data": str(root / "OmniVault-Data")
         }
 
-    roms_vol = Path("/Volumes/ROMS")
-    if roms_vol.exists() and os.access(str(roms_vol), os.W_OK):
-        root = roms_vol
-        preset_id = "portable_roms"
-        preset_label = "Portable ROMs Drive (/Volumes/ROMS)"
-        roms_path = str(root)
-    else:
-        games_vol = Path("/Volumes/GAMES")
-        if games_vol.exists() and os.access(str(games_vol), os.W_OK):
-            root = games_vol
-            preset_id = "games_vol"
-            preset_label = "Dedicated Games Volume (/Volumes/GAMES)"
-            roms_path = str(root / "ROMs")
-        else:
-            root = Path.home() / "OmniVault"
-            preset_id = "user_home"
-            preset_label = "Local macOS Storage (~/OmniVault)"
-            roms_path = str(root / "ROMs")
-
+    root = Path.home() / "OmniVault"
     return {
-        "preset_id": preset_id,
-        "preset_label": preset_label,
-        "dir_roms": roms_path,
+        "preset_id": "user_home",
+        "preset_label": "Local macOS Storage (~/OmniVault)",
+        "dir_roms": str(root / "ROMs"),
         "dir_app_data": str(root / "OmniVault-Data")
     }
 
@@ -243,13 +222,10 @@ def get_storage_config() -> Dict[str, Any]:
         dir_app_data = _clean_win(dir_app_data, quick_defaults["dir_app_data"])
         app_bundle_path = r"C:\OmniVault"
     else:
-        # App bundle path
-        app_bundle_path = "/Volumes/ROMS/OmniVault.app"
-        if not Path(app_bundle_path).exists():
-            if Path("/Applications/OmniVault.app").exists():
-                app_bundle_path = "/Applications/OmniVault.app"
-            else:
-                app_bundle_path = str(Path(__file__).resolve().parent.parent.parent.parent)
+        if Path("/Applications/OmniVault.app").exists():
+            app_bundle_path = "/Applications/OmniVault.app"
+        else:
+            app_bundle_path = str(Path(__file__).resolve().parent.parent.parent.parent)
 
     detected_volumes = get_detected_volumes()
     try:
@@ -305,6 +281,10 @@ def save_storage_config(payload: Dict[str, Any]) -> Dict[str, Any]:
     STORAGE_POINTER_FILE.parent.mkdir(parents=True, exist_ok=True)
     with open(STORAGE_POINTER_FILE, "w", encoding="utf-8") as f:
         json.dump(pointer_data, f, indent=2)
+    try:
+        os.chmod(STORAGE_POINTER_FILE, 0o600)
+    except OSError:
+        pass
 
     # Save to settings database
     try:
@@ -381,7 +361,7 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         except Exception as e:
             return {"canceled": True, "path": None, "error": str(e)}
 
-    fallback_posix = str(Path("/Volumes/ROMS")) if Path("/Volumes/ROMS").exists() else str(Path.home())
+    fallback_posix = str(Path.home())
     initial_dir = _sanitize_dialog_dir(default_path, fallback_posix)
 
     script = '''

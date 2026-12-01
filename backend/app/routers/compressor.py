@@ -37,7 +37,7 @@ def get_dolphintool_path() -> Optional[str]:
 @router.get("/audit")
 def audit_storage():
     """
-    Audits /Volumes/ROMS for real uncompressed CD/DVD disc images (.iso, .bin/.cue, .gdi)
+    Audits the configured ROMs directory for real uncompressed CD/DVD disc images (.iso, .bin/.cue, .gdi)
     that can be losslessly compressed into CHD format to reclaim drive space.
     """
     chdman_path = get_chdman_path()
@@ -131,7 +131,7 @@ def audit_storage():
         "total_projected_gb": round(total_projected_mb / 1024, 2),
         "total_potential_savings_gb": round((total_current_mb - total_projected_mb) / 1024, 2),
         "candidates": candidates,
-        "message": "Found real disc candidates ready for compression." if candidates else "No uncompressed disc images (.iso, .cue, .gdi) found on /Volumes/ROMS. Download a PS1, PS2, Saturn, or Dreamcast disc game to compress it."
+        "message": "Found real disc candidates ready for compression." if candidates else "No uncompressed disc images (.iso, .cue, .gdi) found in your ROMs folder. Download a PS1, PS2, Saturn, or Dreamcast disc game to compress it."
     }
 
 @router.post("/convert")

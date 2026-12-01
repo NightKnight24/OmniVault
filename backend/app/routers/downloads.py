@@ -440,6 +440,11 @@ async def start_download(payload: Dict[str, Any] = Body(...)):
     if download_type in ("magnet", "torrent"):
         magnet_or_torrent = payload.get("magnet_uri") or payload.get("direct_url") or game["magnet_uri"]
         if magnet_or_torrent and (magnet_or_torrent.startswith("magnet:") or magnet_or_torrent.endswith(".torrent")):
+            from ..services.realdebrid_service import is_realdebrid_active
+            from ..services.torrent_policy import check_torrent_download_allowed
+            ok_tor, deny_msg = check_torrent_download_allowed(is_realdebrid_active())
+            if not ok_tor:
+                raise HTTPException(status_code=400, detail=deny_msg)
             # Start native BitTorrent download via aria2c worker
             filename = payload.get("filename") or f"{game['title']}.zip"
             try:
@@ -654,6 +659,14 @@ async def start_bundle_download(payload: Dict[str, Any] = Body(...)):
             filename = urllib.parse.unquote(raw_name) if raw_name else f"{game['title']}_{role_tag}_{idx}.zip"
 
         is_tor = url.startswith("magnet:") or url.lower().endswith(".torrent")
+        if is_tor:
+            from ..services.realdebrid_service import is_realdebrid_active
+            from ..services.torrent_policy import check_torrent_download_allowed
+            ok_tor, deny_msg = check_torrent_download_allowed(is_realdebrid_active())
+            if not ok_tor:
+                if not queued_items and len(items) == 1:
+                    raise HTTPException(status_code=400, detail=deny_msg)
+                continue
         try:
             q_item = queue_download(
                 game_id=game["id"],

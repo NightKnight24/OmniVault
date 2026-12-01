@@ -17,6 +17,7 @@ jobs:
   build-macos-arm64:
     name: Build Signed macOS Apple Silicon App & Publish Release
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4

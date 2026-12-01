@@ -164,9 +164,9 @@ def init_db():
     
     # Default settings
     if sys.platform == "win32":
-        default_downloads_dir = "C:\\OmniVault\\ROMs"
+        default_downloads_dir = r"C:\OmniVault\ROMs"
     else:
-        default_downloads_dir = "/Volumes/ROMS" if Path("/Volumes/ROMS").exists() else str(Path.home() / "Downloads" / "OmniVault")
+        default_downloads_dir = str(Path.home() / "Downloads" / "OmniVault")
     cursor.execute("""
     INSERT OR REPLACE INTO settings (key, value) VALUES ('download_dir', ?)
     """, (default_downloads_dir,))

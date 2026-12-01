@@ -462,7 +462,10 @@ def scrape_and_populate_full_library(db_path: Path, max_per_system: Optional[int
             genre = classify_genre(title)
             
             # File size
-            size_bytes = int(file_info.get("size", 0) or 0)
+            try:
+                size_bytes = int(float(file_info.get("size", 0) or 0))
+            except (TypeError, ValueError):
+                size_bytes = 0
             size_mb = round(size_bytes / (1024 * 1024), 2) if size_bytes > 0 else 0.0
             
             # Box Art and Screenshots
@@ -478,8 +481,10 @@ def scrape_and_populate_full_library(db_path: Path, max_per_system: Optional[int
             box_art_2d = f"https://raw.githubusercontent.com/libretro-thumbnails/{repo}/master/Named_Boxarts/{quoted_box}.png"
             snap = f"https://raw.githubusercontent.com/libretro-thumbnails/{repo}/master/Named_Snaps/{quoted_box}.png"
             
-            # Direct Download & Magnet Link
-            quoted_download_path = urllib.parse.quote(raw_fname)
+            # Direct Download & Magnet Link (guard traversal & encode path cleanly)
+            if ".." in raw_fname:
+                continue
+            quoted_download_path = urllib.parse.quote(raw_fname.lstrip("/"), safe="")
             direct_url = f"https://archive.org/download/{collection}/{quoted_download_path}"
             magnet_uri = make_magnet_link(title, platform)
             
@@ -536,6 +541,7 @@ def scrape_and_populate_full_library(db_path: Path, max_per_system: Optional[int
 
 if __name__ == "__main__":
     import sys
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/Volumes/ROMS/OmniVault-Source/backend/data/vault.db")
+    default_db = Path(__file__).resolve().parents[2] / "data" / "vault.db"
+    target = Path(sys.argv[1]) if len(sys.argv) > 1 else default_db
     # No limit - scrape 100% of all games!
     scrape_and_populate_full_library(target, max_per_system=None)

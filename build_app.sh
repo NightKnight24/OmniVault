@@ -2,13 +2,7 @@
 set -e
 
 SOURCE_DIR="${SOURCE_DIR:-$(cd "$(dirname "$0")" && pwd)}"
-if [ -z "${APP_DIR:-}" ]; then
-    if [ -d "/Volumes/ROMS" ] && [ -w "/Volumes/ROMS" ]; then
-        APP_DIR="/Volumes/ROMS/OmniVault.app"
-    else
-        APP_DIR="$SOURCE_DIR/build/OmniVault.app"
-    fi
-fi
+APP_DIR="${APP_DIR:-$SOURCE_DIR/build/OmniVault.app}"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -126,9 +120,9 @@ cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.8</string>
+    <string>2.2.0</string>
     <key>CFBundleVersion</key>
-    <string>14</string>
+    <string>15</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

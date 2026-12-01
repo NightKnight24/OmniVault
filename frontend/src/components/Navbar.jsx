@@ -4,6 +4,7 @@ import {
   HardDrive, Library, Heart, Volume2, VolumeX, Sliders, Globe, Disc
 } from 'lucide-react';
 import { playClick } from '../utils/soundEffects';
+import { useI18n } from '../i18n/I18nContext';
 
 export default function Navbar({
   searchTerm,
@@ -23,6 +24,7 @@ export default function Navbar({
   soundEnabled = true,
   onToggleSound
 }) {
+  const { t } = useI18n();
   const handleNav = (view) => {
     playClick();
     onSelectView(view);
@@ -75,7 +77,7 @@ export default function Navbar({
             }`}
           >
             <Library className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">Catalog</span>
+            <span className="hidden lg:inline">{t('nav.catalog')}</span>
           </button>
 
           <button
@@ -88,7 +90,7 @@ export default function Navbar({
             }`}
           >
             <HardDrive className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">Downloaded</span>
+            <span className="hidden lg:inline">{t('nav.installed')}</span>
             {installedCount > 0 && (
               <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${
                 currentView === 'downloaded' ? 'bg-black/30 text-black font-extrabold' : 'bg-slate-800 text-cyan-400'
@@ -108,7 +110,7 @@ export default function Navbar({
             }`}
           >
             <Heart className={`w-3.5 h-3.5 ${currentView === 'favorites' ? 'fill-white' : 'text-rose-400'}`} />
-            <span className="hidden lg:inline">Favorites</span>
+            <span className="hidden lg:inline">{t('nav.favorites')}</span>
             {favoritesCount > 0 && (
               <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${
                 currentView === 'favorites' ? 'bg-white/30 text-white font-extrabold' : 'bg-slate-800 text-rose-400'
@@ -127,7 +129,7 @@ export default function Navbar({
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder={totalGames ? 'Search titles, console, or genre (e.g. switch rpg)...' : 'Search titles, console, or genre...'}
+              placeholder={t('nav.searchPlaceholder')}
               className="w-full bg-slate-900/90 border border-slate-700/60 rounded-xl pl-9 pr-8 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500/50 focus:border-cyan-500 transition-all shadow-inner"
             />
             {searchTerm && (

@@ -1064,7 +1064,7 @@ async def get_game(game_id: str):
             pid = prov["id"]
             if pid in seen_ids:
                 continue
-            if prov.get("type") in ("torznab", "torrent", "json_torrent_api", "rss_torrent_feed"):
+            if prov.get("type") in ("torznab", "torrent", "json_torrent_api", "rss_torrent_feed", "stremio_rd_addon"):
                 seen_ids.add(pid)
                 helpers.append({
                     "source_id": pid,
@@ -1361,6 +1361,13 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
     rd_active = is_realdebrid_active()
     rd_unlocked = sum(1 for m in mirrors if m.get("is_realdebrid"))
     bundles = build_release_bundles(mirrors, title, platform) if not source_id else []
+    from ..services.torrent_policy import get_torrent_mode
+    torrent_mode = get_torrent_mode()
+    source_groups = {
+        "direct": [m for m in mirrors if m.get("is_direct") and not m.get("is_realdebrid") and not m.get("is_torrent")],
+        "rd_only": [m for m in mirrors if m.get("is_realdebrid") or m.get("requires_realdebrid")],
+        "torrents": [m for m in mirrors if m.get("is_torrent")],
+    }
     return {
         "game_id": game_id,
         "title": title,
@@ -1370,6 +1377,8 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
         "total_streams": len(mirrors),
         "streams": mirrors,
         "bundles": bundles,
+        "source_groups": source_groups,
+        "torrent_mode": torrent_mode,
         "realdebrid_active": rd_active,
         "realdebrid_unlocked_count": rd_unlocked,
         "supported_hosts_count": len(get_supported_hoster_domains()),

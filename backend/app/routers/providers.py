@@ -19,6 +19,7 @@ from ..services.realdebrid_service import (
     test_realdebrid_key,
     verify_and_save_realdebrid_config,
 )
+from ..services.torrent_policy import get_torrent_mode, set_torrent_mode
 from ..services.thegamesdb_service import (
     get_thegamesdb_config,
     save_thegamesdb_config,
@@ -156,6 +157,20 @@ def remove_search_template(template_id: str):
     if not success:
         raise HTTPException(status_code=404, detail="Template not found")
     return {"status": "deleted", "id": template_id}
+
+
+@router.get("/torrent-mode")
+def read_torrent_mode():
+    return {"torrent_mode": get_torrent_mode()}
+
+
+@router.post("/torrent-mode")
+def update_torrent_mode(payload: Dict[str, Any] = Body(...)):
+    try:
+        saved = set_torrent_mode(payload.get("torrent_mode") or payload.get("mode") or "")
+        return {"status": "ok", "torrent_mode": saved}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ---------------- Real-Debrid Integration ----------------

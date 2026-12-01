@@ -21,10 +21,8 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from app.scrapers.metadata_scraper import fetch_wikipedia_game_synopsis_sync
 
-DB_PATHS = [
-    Path("/Volumes/ROMS/OmniVault-Source/backend/data/vault.db"),
-    Path("/Volumes/ROMS/OmniVault.app/Contents/Resources/backend/data/vault.db")
-]
+DEFAULT_DB_PATH = SCRIPT_DIR / "data" / "vault.db"
+DB_PATHS = [DEFAULT_DB_PATH]
 
 USER_AGENT = "OmniVaultRetroPreservation/2.0 (https://omnivault.org; contact@omnivault.org)"
 
