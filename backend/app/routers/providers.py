@@ -13,6 +13,7 @@ from ..scrapers.providers.manager import (
     toggle_custom_provider,
 )
 from ..services.mirror_resolver import export_source_pack, import_source_pack
+from ..services.url_validation import validate_url
 from ..services.realdebrid_service import (
     get_realdebrid_config,
     test_realdebrid_key,
@@ -51,6 +52,7 @@ def create_provider(payload: Dict[str, Any] = Body(...)):
         )
 
     try:
+        endpoint_url = validate_url(endpoint_url, allow_loopback=(provider_type == "torznab"))
         provider = add_custom_provider(
             name=name,
             endpoint_url=endpoint_url,
@@ -91,6 +93,11 @@ async def test_provider_connection(payload: Dict[str, Any] = Body(...)):
 
     if not endpoint_url:
         raise HTTPException(status_code=400, detail="Endpoint URL is required")
+
+    try:
+        endpoint_url = validate_url(endpoint_url, allow_loopback=(provider_type == "torznab"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     temp_provider = build_provider_instance(
         provider_id="temp-test",
@@ -134,6 +141,11 @@ def create_search_template(payload: Dict[str, Any] = Body(...)):
 
     if "{title}" not in url_template:
         raise HTTPException(status_code=400, detail="URL template must contain '{title}' placeholder")
+
+    try:
+        validate_url(url_template.replace("{title}", "test"), allow_loopback=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     return add_search_template(name, url_template, description)
 

@@ -134,7 +134,7 @@ async def process_batch():
     headers = {"User-Agent": USER_AGENT}
     results = []
 
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True, verify=False) as client:
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
         async def worker(row):
             gid, plat, title, dev, pub, year = row
             async with semaphore:

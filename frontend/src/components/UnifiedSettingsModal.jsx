@@ -500,7 +500,6 @@ export default function UnifiedSettingsModal({
             provider_id: 'webdav',
             webdav_url: edit.webdav_url || '',
             username: edit.username || '',
-            password: edit.password || '',
             base_path: edit.base_path || '',
             clear_token: clearToken,
           }
@@ -511,11 +510,14 @@ export default function UnifiedSettingsModal({
             delete_local_after_upload: Boolean(edit.delete_local_after_upload),
             evict_local_after_sync: Boolean(edit.evict_local_after_sync),
             rclone_remote: edit.rclone_remote?.trim() || '',
-            client_id: edit.client_id?.trim() || '',
-            client_secret: edit.client_secret?.trim() || '',
             clear_token: clearToken,
           };
+      if (pid === 'webdav' && !clearToken && edit.password?.trim()) {
+        payload.password = edit.password.trim();
+      }
       if (!clearToken && pid !== 'webdav') {
+        if (edit.client_id?.trim()) payload.client_id = edit.client_id.trim();
+        if (edit.client_secret?.trim()) payload.client_secret = edit.client_secret.trim();
         if (edit.access_token?.trim()) payload.access_token = edit.access_token.trim();
         if (edit.refresh_token?.trim()) payload.refresh_token = edit.refresh_token.trim();
       }
@@ -2290,6 +2292,11 @@ export default function UnifiedSettingsModal({
                                   <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-800 font-mono">
                                     {p.type}
                                   </span>
+                                  {p.has_api_key && (
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 border border-white/10 font-mono">
+                                      Key {p.api_key_masked || 'Stored'}
+                                    </span>
+                                  )}
                                   {ph && (
                                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono border ${
                                       ph.status === 'online'

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import configparser
 import hashlib
 import html
 import json
@@ -1072,7 +1073,7 @@ async def complete_cloud_oauth_callback(
         form_data["client_secret"] = pending["client_secret"]
 
     try:
-        async with httpx.AsyncClient(timeout=20.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(token_url, data=form_data)
             if resp.status_code != 200:
                 detail = resp.text[:220]
@@ -1146,6 +1147,28 @@ def _extract_rclone_authorize_token(stdout_text: str) -> Optional[str]:
     return None
 
 
+def _resolve_rclone_conf_path(rclone_bin: str, env: Dict[str, str]) -> Path:
+    """Resolves active rclone config file path without touching CLI token secrets."""
+    try:
+        res = subprocess.run(
+            [rclone_bin, "config", "file"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=env,
+        )
+        if res.returncode == 0 and res.stdout:
+            lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+            for ln in reversed(lines):
+                if not ln.startswith("Configuration file") and (ln.endswith(".conf") or os.sep in ln):
+                    return Path(ln).expanduser()
+    except Exception:
+        pass
+    return Path.home() / ".config" / "rclone" / "rclone.conf"
+
+
 def _save_rclone_remote_config(
     rclone_bin: str,
     pid: str,
@@ -1154,83 +1177,45 @@ def _save_rclone_remote_config(
     drive_id: str = "",
     drive_type: str = "",
 ) -> None:
-    """Writes an authenticated rclone remote into local `~/.config/rclone/rclone.conf` non-interactively."""
+    """Writes an authenticated rclone remote directly to mode-0600 rclone.conf without exposing tokens in argv."""
     env = _clean_subprocess_env()
     rtype = RCLONE_BACKEND_BY_PROVIDER[pid]
-    args: List[str] = [
-        rclone_bin,
-        "config",
-        "create",
-        remote_name,
-        rtype,
-        f"token={token_json}",
-        "config_is_local=false",
-        "config_refresh_token=false",
-    ]
+    conf_path = _resolve_rclone_conf_path(rclone_bin, env)
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(conf_path.parent, 0o700)
+    except OSError:
+        pass
+
+    cfg = configparser.RawConfigParser(interpolation=None)
+    cfg.optionxform = str
+    if conf_path.exists():
+        cfg.read(conf_path, encoding="utf-8")
+
+    if not cfg.has_section(remote_name):
+        cfg.add_section(remote_name)
+
+    cfg.set(remote_name, "type", rtype)
+    cfg.set(remote_name, "token", token_json)
     if rtype == "drive":
-        args.extend([
-            "scope=drive",
-            "config_shared_client_id=true",
-            "config_change_team_drive=false",
-        ])
+        cfg.set(remote_name, "scope", "drive")
     else:
-        args.extend([
-            f"drive_type={drive_type or 'personal'}",
-            "config_type=onedrive",
-        ])
+        cfg.set(remote_name, "drive_type", drive_type or "personal")
         if drive_id:
-            args.append(f"drive_id={drive_id}")
-    args.append("--non-interactive")
+            cfg.set(remote_name, "drive_id", drive_id)
 
-    res = subprocess.run(
-        args,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-        env=env,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"rclone config create failed: {(res.stderr or res.stdout or '').strip()[:200]}")
-
-    for _ in range(5):
-        out_txt = (res.stdout or "").strip()
-        if not out_txt.startswith("{"):
-            break
-        try:
-            step = json.loads(out_txt)
-        except Exception:
-            break
-        state = str(step.get("State") or "").strip()
-        if not state:
-            break
-        opt = step.get("Option") or {}
-        ans = opt.get("DefaultStr")
-        if ans in (None, "") and opt.get("Default") is not None:
-            ans = str(opt.get("Default")).lower() if isinstance(opt.get("Default"), bool) else str(opt.get("Default"))
-        if ans in (None, "") and opt.get("Examples"):
-            ans = str(opt["Examples"][0].get("Value") or "")
-        res = subprocess.run(
-            [
-                rclone_bin,
-                "config",
-                "update",
-                remote_name,
-                "--continue",
-                "--state",
-                state,
-                "--result",
-                str(ans if ans is not None else "false"),
-                "--non-interactive",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-            env=env,
-        )
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".rclone_", suffix=".tmp", dir=str(conf_path.parent))
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            cfg.write(fh)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, conf_path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
     remotes_map = detect_rclone_remotes(force=True)
     if remote_name not in (remotes_map.get(rtype) or []):
@@ -1319,7 +1304,7 @@ def start_cloud_rclone_signin(provider_id: str) -> Dict[str, Any]:
             od_drive_type = "personal"
             if access_tok:
                 try:
-                    with httpx.Client(timeout=10.0, verify=False) as client:
+                    with httpx.Client(timeout=10.0) as client:
                         if pid == "gdrive":
                             about = client.get(
                                 "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)",
@@ -1442,7 +1427,7 @@ async def _refresh_oauth_token(provider_id: str, pcfg: Dict[str, Any]) -> str:
         data["client_secret"] = client_secret
 
     try:
-        async with httpx.AsyncClient(timeout=12.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=12.0) as client:
             resp = await client.post(token_url, data=data)
             if resp.status_code == 200:
                 body = resp.json()
@@ -1522,7 +1507,7 @@ async def test_cloud_target(provider_id: str, override_payload: Optional[Dict[st
             '<D:propfind xmlns:D="DAV:"><D:prop><D:quota-available-bytes/></D:prop></D:propfind>'
         )
         try:
-            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, verify=False) as client:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
                 resp = await client.request(
                     "PROPFIND",
                     base_url + "/",
@@ -1652,7 +1637,7 @@ async def test_cloud_target(provider_id: str, override_payload: Optional[Dict[st
         return {"status": "error", "provider_id": pid, "mode": "api", "message": "Access token missing — click Browser Sign-In to connect."}
 
     try:
-        async with httpx.AsyncClient(timeout=12.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=12.0) as client:
             if pid == "gdrive":
                 url = "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName),storageQuota"
                 resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
@@ -1711,12 +1696,19 @@ def schedule_cloud_mount_eviction(file_path: Path, delay_secs: float = 15.0) -> 
     """
     if sys.platform != "darwin":
         return
-    p_str = str(file_path)
+    try:
+        resolved = file_path.resolve()
+        home_lib = (Path.home() / "Library").resolve()
+        icloud_root = home_lib / "Mobile Documents"
+        cloudstorage_root = home_lib / "CloudStorage"
+    except (OSError, ValueError):
+        return
+
     cmd: Optional[List[str]] = None
-    if "Mobile Documents" in p_str and Path("/usr/bin/brctl").exists():
-        cmd = ["/usr/bin/brctl", "evict", p_str]
-    elif "CloudStorage" in p_str and Path("/usr/bin/fileproviderctl").exists():
-        cmd = ["/usr/bin/fileproviderctl", "evict", p_str]
+    if resolved.is_relative_to(icloud_root) and Path("/usr/bin/brctl").exists():
+        cmd = ["/usr/bin/brctl", "evict", str(resolved)]
+    elif resolved.is_relative_to(cloudstorage_root) and Path("/usr/bin/fileproviderctl").exists():
+        cmd = ["/usr/bin/fileproviderctl", "evict", str(resolved)]
     if not cmd:
         return
 
@@ -2063,7 +2055,7 @@ async def stream_url_to_cloud_api(
         if not token:
             raise ValueError(f"Not signed in to {CLOUD_PROVIDER_META.get(pid, {}).get('name', pid)}")
 
-    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True, verify=False) as client:
+    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
         async with client.stream("GET", source_url, headers=request_headers) as response:
             if response.status_code not in (200, 206):
                 raise RuntimeError(f"Mirror returned HTTP {response.status_code}")
@@ -2246,7 +2238,7 @@ async def upload_file_to_cloud_api(
                 progress_cb=progress_cb,
             )
 
-        async with httpx.AsyncClient(timeout=120.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             if pid == "webdav":
                 webdav_base, webdav_auth = _webdav_auth_and_base(pcfg)
                 if not webdav_base:

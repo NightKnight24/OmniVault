@@ -17,6 +17,7 @@ from .realdebrid_service import (
     is_hoster_url,
     is_realdebrid_active,
 )
+from .url_validation import validate_url
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -159,8 +160,7 @@ def add_or_update_mirror_source(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     if not name or not url:
         raise ValueError("Source name and URL are required")
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("Source URL must start with http:// or https://")
+    url = validate_url(url, allow_loopback=False)
     if adapter not in SUPPORTED_ADAPTERS:
         raise ValueError(f"Unsupported adapter '{adapter}'. Must be one of: {', '.join(SUPPORTED_ADAPTERS)}")
 
@@ -553,13 +553,19 @@ def _extract_match_tokens(
     if "switch" not in p_words and "2" not in p_words:
         s = re.sub(r"\b(?:nintendo\s+)?switch\s+2\b", " ", s, flags=re.IGNORECASE)
 
-    # Strip software versions, firmware requirements, disc indicators, multi-lang counts
+    # Strip software versions, firmware requirements, disc/part archive splits, Switch upd revisions, multi-lang counts
+    s = re.sub(r"\.(?:part)\s*\d+\b", " ", s, flags=re.IGNORECASE)
+    if "part" not in p_words:
+        s = re.sub(r"\b(?:part|pt)\s*\d+(?:\s*of\s*\d+)?\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:cd|dvd|disc)\s*\d+(?:\s*of\s*\d+)?\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:upd|update)\s*v?\d+(?:\.\d+)*\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b\d+\s*dlcs?\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bv\d{4,}\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(?:v|ver|version|patch)\s*\d+(?:\.\d+){1,4}[a-z]?\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bv\d+\.\d+\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bfw\s*\d+(?:\.\d+)?\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bmulti\s*\d+\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\bbuild\s*\d+\b", " ", s, flags=re.IGNORECASE)
-    s = re.sub(r"\bdisc\s*\d+(?:\s*of\s*\d+)?\b", " ", s, flags=re.IGNORECASE)
 
     # Split camelCase before lowering, preserving compounds like Switch2/PS5/N64/3DS/2K25
     protected: List[str] = []
@@ -789,6 +795,97 @@ def title_matches_game(
     return (True, score)
 
 
+_PLATFORM_CONFLICT_PATTERNS: List[Tuple[str, re.Pattern]] = [
+    ("PS5", re.compile(r"\bps5\b|\bplaystation\s*5\b", re.I)),
+    ("PS4", re.compile(r"\bps4\b|\bplaystation\s*4\b", re.I)),
+    ("PS3", re.compile(r"\bps3\b|\bplaystation\s*3\b", re.I)),
+    ("PS2", re.compile(r"\bps2\b|\bplaystation\s*2\b", re.I)),
+    ("PS1", re.compile(r"\bps1\b|\bpsx\b|\bplaystation\s*1\b", re.I)),
+    ("PSP", re.compile(r"[\[\(]\s*psp\s*[\]\)]|\bpsp\b", re.I)),
+    ("PSVITA", re.compile(r"\bpsvita\b|\bps\s*vita\b", re.I)),
+    ("SWITCH2", re.compile(r"\bswitch\s*2\b|\bswitch2\b", re.I)),
+    ("SWITCH", re.compile(r"\bnintendo\s+switch\b(?!\s*2)|\bnsw\b|[\[\(]\s*switch\s*[\]\)]|\.(?:nsp|xci|nsz)\b", re.I)),
+    ("3DS", re.compile(r"\bnintendo\s+3ds\b|[\[\(]\s*3ds\s*[\]\)]|\b3ds\b", re.I)),
+    ("NDS", re.compile(r"\bnintendo\s+ds\b|[\[\(]\s*nds\s*[\]\)]", re.I)),
+    ("WIIU", re.compile(r"\bwii\s*u\b|\bwiiu\b", re.I)),
+    ("GAMECUBE", re.compile(r"\bgamecube\b|[\[\(]\s*gcn\s*[\]\)]", re.I)),
+    ("XBOX360", re.compile(r"\bxbox\s*360\b|\bxbox360\b", re.I)),
+    ("XBOXONE", re.compile(r"\bxbox\s*one\b", re.I)),
+    ("XBOXSERIESX", re.compile(r"\bxbox\s*series\b", re.I)),
+    ("DREAMCAST", re.compile(r"\bdreamcast\b", re.I)),
+    ("WINDOWS", re.compile(r"[\[\(]\s*(?:pc|windows|win64|win32)\s*[\]\)]|\.(?:exe|msi)\b", re.I)),
+    ("MACOS", re.compile(r"[\[\(]\s*(?:mac|macos|osx)\s*[\]\)]|\.dmg\b", re.I)),
+]
+
+_COMPATIBLE_PLATFORMS: Dict[str, set] = {
+    "SWITCH2": {"SWITCH2", "SWITCH"},
+    "SWITCH": {"SWITCH", "SWITCH2"},
+    "PS5": {"PS5", "PS4"},
+    "PS4": {"PS4"},
+    "PS3": {"PS3"},
+    "PS2": {"PS2"},
+    "PS1": {"PS1"},
+    "PSP": {"PSP"},
+    "PSVITA": {"PSVITA"},
+    "3DS": {"3DS", "NDS"},
+    "NDS": {"NDS"},
+    "WIIU": {"WIIU"},
+    "WII": {"WII", "GAMECUBE"},
+    "GAMECUBE": {"GAMECUBE"},
+    "XBOXSERIESX": {"XBOXSERIESX", "XBOXONE", "XBOX360"},
+    "XBOXONE": {"XBOXONE"},
+    "XBOX360": {"XBOX360"},
+    "WINDOWS": {"WINDOWS"},
+    "MACOS": {"MACOS"},
+}
+
+
+def _platform_conflicts(candidate_text: str, platform: Optional[str], query_title: str = "") -> bool:
+    """Rejects candidates explicitly tagged for an incompatible console (e.g. [PS4] when Switch is selected)."""
+    plat_up = (platform or "").strip().upper()
+    if not plat_up or plat_up in ("ALL", "RETRO"):
+        return False
+    allowed = _COMPATIBLE_PLATFORMS.get(plat_up, {plat_up})
+    text_low = _fold_ascii(candidate_text or "").lower()
+    q_low = _fold_ascii(query_title or "").lower()
+    for tag_plat, pat in _PLATFORM_CONFLICT_PATTERNS:
+        if tag_plat in allowed:
+            continue
+        if tag_plat.lower() in q_low:
+            continue
+        if pat.search(text_low):
+            return True
+    return False
+
+
+def _extract_part_number(context_txt: str, href: str = "") -> Optional[int]:
+    """Extracts 1..99 archive part/disc numbers from release link labels or filenames."""
+    combined = f"{context_txt or ''} {href or ''}"
+    for rx in (
+        r"(?:\.|\[|\(|\b|_|-)(?:part|pt)\s*0*(\d{1,2})(?:\b|\]|\)|\.|_|-)",
+        r"(?:\.|\[|\(|\b|_|-)(?:disc|cd|dvd)\s*0*(\d{1,2})(?:\b|\]|\)|\.|_|-)",
+    ):
+        m = re.search(rx, combined, re.IGNORECASE)
+        if m:
+            num = int(m.group(1))
+            if 1 <= num <= 99:
+                return num
+    return None
+
+
+def _infer_release_role(title: str, source_name: str = "", filename: str = "") -> str:
+    combined = f"{source_name} {title} {filename}".lower()
+    if any(k in combined for k in ("backport", "[fix", "fix pkg", "backport / fix")):
+        return "backport"
+    if re.search(r"\b(dlc|addon|add-on)\b", combined):
+        return "dlc"
+    if re.search(r"\b(update|patch)\b", combined) or (
+        re.search(r"\bv\d+(?:\.\d+)*\b", combined) and not re.search(r"\bbase\b", combined)
+    ):
+        return "update"
+    return "base"
+
+
 def _classify_release_stream(anchor_text: str, href: str, platform: str, is_pkg: bool = False) -> tuple:
     """Classifies a release anchor/URL into (stream_type, extension) for Base Game / Update / DLC / Backport."""
     combined = f"{anchor_text} {href}".lower()
@@ -866,31 +963,34 @@ def _extract_hoster_links(
     limit: int,
     is_pkg: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Extracts Real-Debrid-compatible hoster links from a post page, classified by Base/Update/DLC."""
+    """Extracts Real-Debrid-compatible hoster links from a post page, classified by Base/Update/DLC/Part."""
     extracted: List[Dict[str, Any]] = []
     seen_dl = set()
     rd_active = is_realdebrid_active()
 
-    for la in soup.find_all("a", href=True):
-        lh = html.unescape(la["href"].strip())
+    def _add_candidate(raw_href: str, context_txt: str) -> bool:
+        lh = html.unescape((raw_href or "").strip())
         if not lh.startswith("http") or lh in seen_dl:
-            continue
+            return False
         if not is_hoster_url(lh):
-            continue
+            return False
         seen_dl.add(lh)
 
-        lt = la.get_text(" ", strip=True)
-        parent_txt = la.parent.get_text(" ", strip=True)[:120] if la.parent else ""
-        context_txt = f"{lt} {parent_txt}".strip()
         stream_type, ext = _classify_release_stream(context_txt, lh, platform, is_pkg=is_pkg)
+        part_num = _extract_part_number(context_txt, lh)
+        part_suffix = f" [Part {part_num}]" if part_num is not None else ""
+        fname_part = f"_Part{part_num}" if part_num is not None else ""
+        role = _infer_release_role(f"{post_title} [{stream_type}]", source_label, context_txt)
 
         is_direct = rd_active
         badge = f"⚡ REAL-DEBRID • {stream_type.upper()}" if rd_active else f"🌐 {stream_type.upper()}"
+        if part_num is not None:
+            badge = f"{badge} P{part_num}"
 
         extracted.append({
-            "title": f"{post_title} [{stream_type}]",
+            "title": f"{post_title} [{stream_type}]{part_suffix}",
             "platform": platform,
-            "filename": f"{post_title}_{stream_type.replace(' ', '_').replace('/', '_')}{ext}",
+            "filename": f"{post_title}_{stream_type.replace(' ', '_').replace('/', '_')}{fname_part}{ext}",
             "direct_url": lh,
             "source_id": source_id,
             "source_name": f"{source_label} [{stream_type}]",
@@ -900,9 +1000,28 @@ def _extract_hoster_links(
             "page_url": post_url,
             "badge": badge,
             "badge_color": "cyan" if rd_active else "purple",
+            "part_number": part_num,
+            "release_role": role,
         })
-        if len(extracted) >= limit:
-            break
+        return len(extracted) >= limit
+
+    for el in soup.find_all(["a", "button", "div"]):
+        for attr in ("href", "data-url", "data-href", "data-link"):
+            cand_url = el.get(attr)
+            if not cand_url:
+                continue
+            lt = el.get_text(" ", strip=True)
+            parent_txt = el.parent.get_text(" ", strip=True)[:140] if el.parent else ""
+            context_txt = f"{lt} {parent_txt}".strip()
+            if _add_candidate(cand_url, context_txt):
+                return extracted
+
+    if not extracted:
+        raw_html_str = str(soup)
+        for m in re.finditer(r"https?://[^\s\"'<>\\]+", raw_html_str):
+            raw_u = m.group(0).rstrip(".,;)]}")
+            if _add_candidate(raw_u, post_title):
+                break
 
     return extracted
 
@@ -933,7 +1052,7 @@ async def _probe_direct_speed(url: str) -> Dict[str, Any]:
 
     start = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=2.2, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(timeout=2.2, follow_redirects=True) as client:
             async with client.stream("GET", url, headers=headers) as resp:
                 latency_ms = max(1, round((time.monotonic() - start) * 1000))
                 if resp.status_code not in (200, 206):
@@ -1096,7 +1215,7 @@ class MirrorResolver:
     ) -> Dict[str, Any]:
         start = time.time()
         try:
-            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True, verify=False) as client:
+            async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
                 resp = await client.get(url, headers={"User-Agent": USER_AGENT})
                 latency = round((time.time() - start) * 1000)
                 is_ok = 200 <= resp.status_code < 400
@@ -1178,59 +1297,76 @@ class MirrorResolver:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
         try:
-            async with httpx.AsyncClient(timeout=9.0, follow_redirects=True, verify=False, headers=browser_headers) as client:
-                resp = await client.get(search_url)
-                if resp.status_code != 200:
-                    return results
+            async with httpx.AsyncClient(timeout=9.0, follow_redirects=True, headers=browser_headers) as client:
+                def _collect_scored_candidates(doc_soup: BeautifulSoup) -> List[Tuple[float, int, str, str]]:
+                    anchors = doc_soup.select(link_selector) if link_selector else doc_soup.find_all("a", href=True)
+                    collected: List[Tuple[float, int, str, str]] = []
+                    seen_posts = set()
 
-                soup = BeautifulSoup(resp.text, "html.parser")
-                anchors = soup.select(link_selector) if link_selector else soup.find_all("a", href=True)
-                scored_candidates: List[Tuple[float, int, str, str]] = []
-                seen_posts = set()
-
-                for a in anchors:
-                    text = a.get_text(" ", strip=True)
-                    href = (a.get("href") or "").strip()
-                    if not text or not href:
-                        continue
-                    abs_href = urllib.parse.urljoin(base_url + "/", href)
-                    if abs_href in seen_posts or abs_href.rstrip("/") == base_url:
-                        continue
-                    if root_host and root_host not in abs_href.lower():
-                        continue
-                    low_href = abs_href.lower()
-                    if any(bad.lower() in low_href for bad in exclude_paths) or any(nav in low_href for nav in ("/badge/", "/collection/", "/publisher/")):
-                        continue
-                    low_text = text.lower()
-                    if any(bad.lower() in low_text for bad in exclude_keywords):
-                        continue
-
-                    low_combo = f"{low_text} {low_href}"
-                    if p_keywords and isinstance(p_keywords, list):
-                        if not any(str(kw).lower() in low_combo for kw in p_keywords):
+                    for a in anchors:
+                        text = a.get_text(" ", strip=True)
+                        href = (a.get("href") or "").strip()
+                        if not text or not href:
+                            continue
+                        abs_href = urllib.parse.urljoin(base_url + "/", href)
+                        if abs_href in seen_posts or abs_href.rstrip("/") == base_url:
+                            continue
+                        if root_host and root_host not in abs_href.lower():
+                            continue
+                        low_href = abs_href.lower()
+                        if any(bad.lower() in low_href for bad in exclude_paths) or any(nav in low_href for nav in ("/badge/", "/collection/", "/publisher/")):
+                            continue
+                        low_text = text.lower()
+                        if any(bad.lower() in low_text for bad in exclude_keywords):
                             continue
 
-                    clean_title = text
-                    if title_clean_regex:
-                        clean_title = re.sub(str(title_clean_regex), "", text, flags=re.IGNORECASE).strip()
-                        clean_title = re.sub(r"\s+", " ", clean_title).strip(" -:") or text
+                        low_combo = f"{low_text} {low_href}"
+                        if p_keywords and isinstance(p_keywords, list):
+                            if not any(str(kw).lower() in low_combo for kw in p_keywords):
+                                continue
 
-                    matched, m_score = title_matches_game(query, clean_title, platform=platform, strict=strict)
-                    if not matched and len(clean_title) > 30:
-                        leaf_slug = re.sub(r"\.(?:html?|php|aspx)$", "", abs_href.rstrip("/").rsplit("/", 1)[-1], flags=re.IGNORECASE)
-                        leaf_slug = re.sub(r"[-_](?:nsp|xci|nsz|pkg|rom|iso|cia|vpk)(?:[-_]\d+)?$", "", leaf_slug, flags=re.IGNORECASE)
-                        leaf_slug = leaf_slug.replace("-", " ").replace("_", " ").strip()
-                        slug_ok, slug_score = title_matches_game(query, leaf_slug, platform=platform, strict=strict)
-                        if slug_ok:
-                            matched = True
-                            m_score = slug_score
-                            clean_title = leaf_slug.title()
-                    if not matched:
-                        continue
+                        clean_title = text
+                        if title_clean_regex:
+                            clean_title = re.sub(str(title_clean_regex), "", text, flags=re.IGNORECASE).strip()
+                            clean_title = re.sub(r"\s+", " ", clean_title).strip(" -:") or text
 
-                    part_prio = 0 if not re.search(r"\b(update|dlc|patch|backport)\b", low_text) else 1
-                    seen_posts.add(abs_href)
-                    scored_candidates.append((m_score, part_prio, abs_href, clean_title))
+                        matched, m_score = title_matches_game(query, clean_title, platform=platform, strict=strict)
+                        if not matched and len(clean_title) > 30:
+                            leaf_slug = re.sub(r"\.(?:html?|php|aspx)$", "", abs_href.rstrip("/").rsplit("/", 1)[-1], flags=re.IGNORECASE)
+                            leaf_slug = re.sub(r"[-_](?:nsp|xci|nsz|pkg|rom|iso|cia|vpk)(?:[-_]\d+)?$", "", leaf_slug, flags=re.IGNORECASE)
+                            leaf_slug = leaf_slug.replace("-", " ").replace("_", " ").strip()
+                            slug_ok, slug_score = title_matches_game(query, leaf_slug, platform=platform, strict=strict)
+                            if slug_ok:
+                                matched = True
+                                m_score = slug_score
+                                clean_title = leaf_slug.title()
+                        if not matched:
+                            continue
+
+                        part_prio = 0 if not re.search(r"\b(update|dlc|patch|backport)\b", low_text) else 1
+                        seen_posts.add(abs_href)
+                        collected.append((m_score, part_prio, abs_href, clean_title))
+                    return collected
+
+                resp = await client.get(search_url)
+                scored_candidates: List[Tuple[float, int, str, str]] = []
+                if resp.status_code == 200:
+                    scored_candidates = _collect_scored_candidates(BeautifulSoup(resp.text, "html.parser"))
+
+                # Fallback core query if full title with subtitle returned zero results (still strictly verified against full query!)
+                if not scored_candidates and (":" in query or " - " in query):
+                    short_raw = clean_title_for_search(query.split(" - ")[0].split(":")[0])
+                    q_digits = re.findall(r"\b\d+\b", clean_q)
+                    if (
+                        short_raw
+                        and short_raw.lower() != clean_q.lower()
+                        and len(short_raw.split()) >= 2
+                        and all(d in re.findall(r"\b\d+\b", short_raw) for d in q_digits)
+                    ):
+                        fb_url = _build_search_url(base_url, search_path, short_raw, platform)
+                        fb_resp = await client.get(fb_url)
+                        if fb_resp.status_code == 200:
+                            scored_candidates = _collect_scored_candidates(BeautifulSoup(fb_resp.text, "html.parser"))
 
                 scored_candidates.sort(key=lambda item: (-item[0], item[1]))
                 max_posts = 4 if limit >= 8 else 3
@@ -1303,11 +1439,13 @@ class MirrorResolver:
 
                                 sub_candidates.sort(key=lambda x: x[0])
                                 if sub_candidates:
-                                    top_subs = sub_candidates[:3]
+                                    top_subs = sub_candidates[:4]
                                     sub_resps = await asyncio.gather(
                                         *[client.get(u, headers={"Referer": post_url}, timeout=6.0) for _, u, _ in top_subs],
                                         return_exceptions=True,
                                     )
+                                    hop2_queue: List[Tuple[str, str]] = []
+                                    visited_sub = {post_url} | {u for _, u, _ in top_subs}
                                     for (_, sub_url, sub_label), s_resp in zip(top_subs, sub_resps):
                                         if isinstance(s_resp, Exception) or s_resp.status_code != 200:
                                             continue
@@ -1322,13 +1460,54 @@ class MirrorResolver:
                                             limit=max(1, limit - len(results) - len(hoster_hits)),
                                             is_pkg=is_pkg,
                                         )
-                                        existing_urls = {h["direct_url"] for h in hoster_hits}
-                                        for sh in sub_hits:
-                                            if sh["direct_url"] not in existing_urls:
-                                                hoster_hits.append(sh)
-                                                existing_urls.add(sh["direct_url"])
+                                        if sub_hits:
+                                            existing_urls = {h["direct_url"] for h in hoster_hits}
+                                            for sh in sub_hits:
+                                                if sh["direct_url"] not in existing_urls:
+                                                    hoster_hits.append(sh)
+                                                    existing_urls.add(sh["direct_url"])
+                                        else:
+                                            for h2a in s_soup.find_all("a", href=True):
+                                                h2_href = urllib.parse.urljoin(sub_url, h2a["href"].strip())
+                                                if h2_href in visited_sub:
+                                                    continue
+                                                if root_host and root_host not in h2_href.lower():
+                                                    continue
+                                                if re.search(subpage_link_regex, h2_href, re.IGNORECASE):
+                                                    visited_sub.add(h2_href)
+                                                    hop2_queue.append((h2_href, sub_url))
+                                                    if len(hop2_queue) >= 4:
+                                                        break
                                         if len(results) + len(hoster_hits) >= limit:
                                             break
+
+                                    # Follow 2nd-hop download subpages (e.g. NSWMara ?download -> ?download=1 -> hoster)
+                                    if hop2_queue and len(results) + len(hoster_hits) < limit:
+                                        h2_resps = await asyncio.gather(
+                                            *[client.get(u, headers={"Referer": ref}, timeout=6.0) for u, ref in hop2_queue[:4]],
+                                            return_exceptions=True,
+                                        )
+                                        for (h2_url, _), h2_resp in zip(hop2_queue[:4], h2_resps):
+                                            if isinstance(h2_resp, Exception) or h2_resp.status_code != 200:
+                                                continue
+                                            h2_soup = BeautifulSoup(h2_resp.text, "html.parser")
+                                            h2_hits = _extract_hoster_links(
+                                                h2_soup,
+                                                post_title=post_title,
+                                                post_url=h2_url,
+                                                platform=inferred_plat,
+                                                source_id=source["id"],
+                                                source_label=source["name"],
+                                                limit=max(1, limit - len(results) - len(hoster_hits)),
+                                                is_pkg=is_pkg,
+                                            )
+                                            existing_urls = {h["direct_url"] for h in hoster_hits}
+                                            for sh in h2_hits:
+                                                if sh["direct_url"] not in existing_urls:
+                                                    hoster_hits.append(sh)
+                                                    existing_urls.add(sh["direct_url"])
+                                            if len(results) + len(hoster_hits) >= limit:
+                                                break
                     except Exception as pe:
                         print(f"[{source['name']} post parse error]: {pe}")
 
@@ -1404,7 +1583,7 @@ class MirrorResolver:
             "Accept-Language": "en-US,en;q=0.9",
         }
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, verify=False, headers=browser_headers) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=browser_headers) as client:
                 resp = await client.get(search_url)
                 if resp.status_code != 200:
                     return results
@@ -1591,7 +1770,7 @@ class MirrorResolver:
         cdn_regex = str(cfg.get("cdn_url_regex") or r'https?://[^\s"<>\r\n;]+\.(?:zip|7z|rar|chd|iso)(?:\?[^\s"<>\r\n;]*)?')
 
         try:
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, verify=False, headers={"User-Agent": USER_AGENT}) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
                 resp = await client.get(search_url)
                 if resp.status_code != 200:
                     return results
@@ -1697,7 +1876,7 @@ class MirrorResolver:
         cdn_url_regex = str(cfg.get("cdn_url_regex") or r"https?://[^\"'<>]+\.(?:zip|7z|rar|chd|iso|nsp|cia|vpk)")
 
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, verify=False, headers={"User-Agent": USER_AGENT}) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
                 resp = await client.get(listing_url)
                 if resp.status_code != 200:
                     return results
@@ -1789,7 +1968,7 @@ class MirrorResolver:
         default_ext = str(cfg.get("default_ext") or ".zip")
 
         try:
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, verify=False, headers={"User-Agent": USER_AGENT}) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
                 resp = await client.get(search_url)
                 if resp.status_code != 200:
                     return results
@@ -1876,7 +2055,6 @@ class MirrorResolver:
             async with httpx.AsyncClient(
                 timeout=7.5,
                 follow_redirects=True,
-                verify=False,
                 headers={"User-Agent": "OmniVault/2.0"},
             ) as client:
                 s_resp = await client.get(search_url)
@@ -2105,11 +2283,12 @@ class MirrorResolver:
 
         source_prio_map = {s["id"]: int(s.get("priority", 50)) for s in sources}
 
+        rd_active = is_realdebrid_active()
         tasks = []
         for src in sources:
             if src.get("adapter") == "directory_link":
                 continue
-            tasks.append(self.scrape_source(src, query, platform=platform, limit=12, strict=True))
+            tasks.append(self.scrape_source(src, query, platform=platform, limit=16 if rd_active else 12, strict=True))
 
         try:
             from ..scrapers.providers.manager import get_active_provider_instances
@@ -2130,7 +2309,6 @@ class MirrorResolver:
         all_streams: List[Dict[str, Any]] = []
         seen_urls = set()
         rank = 1
-        rd_active = is_realdebrid_active()
 
         for slist in raw_stream_lists:
             if not isinstance(slist, list):
@@ -2147,6 +2325,8 @@ class MirrorResolver:
 
                 cand_title = str(item.get("title") or "").strip()
                 cand_filename = str(item.get("filename") or "").strip()
+                if _platform_conflicts(f"{cand_title} {cand_filename}", platform, query_title=query):
+                    continue
                 matched_ok, match_score = title_matches_game(
                     query,
                     cand_title,
@@ -2241,6 +2421,8 @@ class MirrorResolver:
                         quality = f"{quality} • Real-Debrid"
 
                 is_downloadable = bool(is_direct or is_realdebrid or is_torrent)
+                part_num = item.get("part_number") or _extract_part_number(f"{cand_title} {cand_filename}", str(d_url))
+                role = item.get("release_role") or _infer_release_role(cand_title, src_name, cand_filename)
                 all_streams.append({
                     "id": f"mirror-{rank}",
                     "title": cand_title or query,
@@ -2268,6 +2450,8 @@ class MirrorResolver:
                     "leechers": leechers,
                     "peers": peers,
                     "source_priority": source_prio_map.get(src_id, 40),
+                    "part_number": part_num,
+                    "release_role": role,
                     "rank": rank,
                 })
                 rank += 1
@@ -2289,7 +2473,7 @@ class MirrorResolver:
             and s["is_realdebrid"]
             and not s["is_torrent"]
             and str(s["direct_url"]).startswith("http")
-        ][:10]
+        ][:20]
 
         dead_urls = set()
 
@@ -2319,7 +2503,7 @@ class MirrorResolver:
             try:
                 check_results = await asyncio.wait_for(
                     asyncio.gather(*[check_hoster_link(s["direct_url"]) for s in rd_check_candidates], return_exceptions=True),
-                    timeout=4.0,
+                    timeout=4.5,
                 )
                 for s, c_res in zip(rd_check_candidates, check_results):
                     if not isinstance(c_res, dict):
@@ -2344,10 +2528,18 @@ class MirrorResolver:
                                 fn_low = clean_fn.lower()
                                 if any(k in fn_low for k in ("backport", "fix")) and "backport" not in title_low:
                                     s["title"] = f"{s['title']} [Backport]"
+                                    s["release_role"] = "backport"
                                 elif re.search(r"\b(dlc|addon|add-on)\b", fn_low) and not re.search(r"\b(dlc|addon|add-on)\b", title_low):
                                     s["title"] = f"{s['title']} [DLC]"
+                                    s["release_role"] = "dlc"
                                 elif re.search(r"\b(update|patch)\b", fn_low) and not re.search(r"\b(update|patch)\b", title_low):
                                     s["title"] = f"{s['title']} [Update]"
+                                    s["release_role"] = "update"
+                                fn_part = _extract_part_number(clean_fn, s["direct_url"])
+                                if fn_part is not None and not s.get("part_number"):
+                                    s["part_number"] = fn_part
+                                    if f"part {fn_part}" not in str(s.get("title") or "").lower():
+                                        s["title"] = f"{s['title']} [Part {fn_part}]"
             except asyncio.TimeoutError:
                 pass
 
@@ -2406,7 +2598,7 @@ class MirrorResolver:
         """Verifies if an HTTP URL accepts range requests or streams cleanly (HTTP 200 or 206) without buffering."""
         try:
             headers = {"User-Agent": USER_AGENT, "Range": "bytes=0-1024"}
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, verify=False) as client:
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
                 async with client.stream("GET", url, headers=headers) as resp:
                     if resp.status_code not in (200, 206):
                         return False
@@ -2419,3 +2611,139 @@ class MirrorResolver:
 
 
 mirror_resolver = MirrorResolver()
+
+
+def build_release_bundles(
+    mirrors: List[Dict[str, Any]],
+    game_title: str,
+    platform: str,
+) -> List[Dict[str, Any]]:
+    """
+    Groups strictly matched mirrors from the same source into 1-click sequential bundles:
+    Base (including multi-part Part 1..N) -> Update -> DLC -> Backport.
+    Only emits bundles when 2+ distinct downloadable items belong together.
+    """
+    if not mirrors:
+        return []
+
+    by_source: Dict[str, List[Dict[str, Any]]] = {}
+    for m in mirrors:
+        src_id = str(m.get("source_id") or "").strip()
+        if not src_id or src_id == "catalog":
+            continue
+        if not m.get("is_downloadable") or m.get("requires_realdebrid"):
+            continue
+        if _platform_conflicts(f"{m.get('title', '')} {m.get('filename', '')}", platform, query_title=game_title):
+            continue
+        ok, _ = title_matches_game(
+            game_title,
+            str(m.get("title") or ""),
+            candidate_filename=str(m.get("filename") or ""),
+            platform=platform,
+            strict=True,
+        )
+        if not ok:
+            continue
+        by_source.setdefault(src_id, []).append(m)
+
+    def _host_key(u: str) -> str:
+        netloc = (urllib.parse.urlparse(str(u or "")).netloc or "").lower()
+        return netloc[4:] if netloc.startswith("www.") else (netloc or "direct")
+
+    bundles: List[Dict[str, Any]] = []
+    for src_id, items in by_source.items():
+        base_items = [m for m in items if (m.get("release_role") or _infer_release_role(m.get("title", ""), m.get("source_name", ""), m.get("filename", ""))) == "base"]
+        upd_items = [m for m in items if (m.get("release_role") or _infer_release_role(m.get("title", ""), m.get("source_name", ""), m.get("filename", ""))) == "update"]
+        dlc_items = [m for m in items if (m.get("release_role") or _infer_release_role(m.get("title", ""), m.get("source_name", ""), m.get("filename", ""))) == "dlc"]
+        bp_items = [m for m in items if (m.get("release_role") or _infer_release_role(m.get("title", ""), m.get("source_name", ""), m.get("filename", ""))) == "backport"]
+
+        selected_base: List[Dict[str, Any]] = []
+        has_multipart = False
+        parted_base = [m for m in base_items if m.get("part_number")]
+        if parted_base:
+            by_host: Dict[str, Dict[int, Dict[str, Any]]] = {}
+            for m in parted_base:
+                hk = _host_key(m.get("direct_url", ""))
+                pnum = int(m["part_number"])
+                by_host.setdefault(hk, {}).setdefault(pnum, m)
+            best_host_parts = max(
+                by_host.values(),
+                key=lambda pm: (len(pm), sum(1 for x in pm.values() if x.get("speed_verified"))),
+            )
+            if len(best_host_parts) >= 2:
+                has_multipart = True
+                selected_base = [best_host_parts[k] for k in sorted(best_host_parts.keys())]
+            elif base_items:
+                selected_base = [base_items[0]]
+        elif base_items:
+            selected_base = [base_items[0]]
+
+        selected_upd: List[Dict[str, Any]] = []
+        parted_upd = [m for m in upd_items if m.get("part_number")]
+        if parted_upd:
+            by_host_u: Dict[str, Dict[int, Dict[str, Any]]] = {}
+            for m in parted_upd:
+                by_host_u.setdefault(_host_key(m.get("direct_url", "")), {}).setdefault(int(m["part_number"]), m)
+            best_u = max(by_host_u.values(), key=lambda pm: len(pm))
+            selected_upd = [best_u[k] for k in sorted(best_u.keys())] if len(best_u) >= 2 else [upd_items[0]]
+        elif upd_items:
+            selected_upd = [upd_items[0]]
+
+        selected_dlc: List[Dict[str, Any]] = []
+        seen_dlc_keys = set()
+        for m in dlc_items:
+            dlc_key = re.sub(r"[^a-z0-9]+", "", str(m.get("filename") or m.get("title") or "").lower())
+            if dlc_key and dlc_key not in seen_dlc_keys:
+                seen_dlc_keys.add(dlc_key)
+                selected_dlc.append(m)
+            elif not dlc_key:
+                selected_dlc.append(m)
+            if len(selected_dlc) >= 8:
+                break
+
+        selected_bp = [bp_items[0]] if bp_items else []
+
+        ordered: List[Dict[str, Any]] = []
+        seen_urls = set()
+        for m in [*selected_base, *selected_upd, *selected_dlc, *selected_bp]:
+            du = m.get("direct_url")
+            if du and du not in seen_urls:
+                seen_urls.add(du)
+                ordered.append(m)
+
+        if len(ordered) < 2:
+            continue
+
+        raw_src_name = str(ordered[0].get("source_name") or src_id)
+        clean_src = re.sub(r"\s*\[[^\]]+\]", "", raw_src_name).strip() or raw_src_name
+        parts_desc: List[str] = []
+        if selected_base:
+            parts_desc.append(f"Base ({len(selected_base)} Parts)" if has_multipart else "Base Game")
+        if selected_upd:
+            parts_desc.append("Update" if len(selected_upd) == 1 else f"Update ({len(selected_upd)} Parts)")
+        if selected_dlc:
+            parts_desc.append(f"{len(selected_dlc)} DLC" if len(selected_dlc) == 1 else f"{len(selected_dlc)} DLCs")
+        if selected_bp:
+            parts_desc.append("Backport")
+
+        total_mb = round(sum(float(x.get("file_size_mb") or 0.0) for x in ordered), 2)
+        bundles.append({
+            "id": f"bundle-{src_id}",
+            "source_id": src_id,
+            "source_name": clean_src,
+            "label": f"{clean_src}: {' + '.join(parts_desc)}",
+            "item_count": len(ordered),
+            "base_count": len(selected_base),
+            "update_count": len(selected_upd),
+            "dlc_count": len(selected_dlc),
+            "has_base": bool(selected_base),
+            "has_multipart": has_multipart,
+            "has_update": bool(selected_upd),
+            "has_dlc": bool(selected_dlc),
+            "has_backport": bool(selected_bp),
+            "total_size_mb": total_mb,
+            "items": ordered,
+        })
+
+    bundles.sort(key=lambda b: (not b["has_base"], -b["item_count"], b["source_name"]))
+    return bundles

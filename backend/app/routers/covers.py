@@ -8,14 +8,35 @@ import hashlib
 from pathlib import Path
 from fastapi import APIRouter, Query, HTTPException, Response, Request
 from fastapi.responses import FileResponse, Response
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 from ..database import get_db_connection, DB_DIR
+from ..services.url_validation import ALLOWED_COVER_HOSTS, validate_url
 from ..services.thegamesdb_service import (
     is_thegamesdb_active,
     lookup_game_thegamesdb,
     MODERN_TGDB_FIRST_PLATFORMS,
     TGDB_PLATFORM_MAP,
 )
+
+MAX_COVER_BYTES = 10 * 1024 * 1024
+
+
+def _detect_verified_image(data: bytes) -> Optional[Tuple[str, str]]:
+    """
+    Validates downloaded cover bytes using magic-byte signatures only.
+    Returns (file_ext, mime_type) or None for non-image / oversized / SVG payloads.
+    """
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 16 or len(data) > MAX_COVER_BYTES:
+        return None
+    if data.startswith(b"\xff\xd8\xff"):
+        return (".jpg", "image/jpeg")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return (".png", "image/png")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return (".webp", "image/webp")
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return (".gif", "image/gif")
+    return None
 
 router = APIRouter(prefix="/api/covers", tags=["Covers"])
 
@@ -159,7 +180,7 @@ async def get_game_cover(title: str = Query(...), platform: Optional[str] = Quer
     ]
 
     if not cover_url:
-        async with httpx.AsyncClient(verify=False, timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=6.0) as client:
             # Tier 1: Exact Wikipedia REST API page summaries
             for cand in candidates:
                 if not cand:
@@ -251,7 +272,7 @@ async def get_cover_image(
     file_hash = hashlib.md5(cache_key.encode()).hexdigest()
     
     # 1. Check disk cache
-    for ext, mime in [(".jpg", "image/jpeg"), (".png", "image/png"), (".webp", "image/webp")]:
+    for ext, mime in [(".jpg", "image/jpeg"), (".png", "image/png"), (".webp", "image/webp"), (".gif", "image/gif")]:
         cached_file = COVERS_CACHE_DIR / f"{file_hash}{ext}"
         if cached_file.exists() and cached_file.stat().st_size > 500:
             if request.method == "HEAD":
@@ -262,36 +283,39 @@ async def get_cover_image(
     data = await get_game_cover(title=title, platform=platform)
     cover_url = data.get("cover_url")
     
-    # 3. If Wikipedia cover found, cache and serve
+    # 3. If Wikipedia/TGDB cover found, cache and serve after strict image signature check
     if cover_url:
         try:
             headers = {"User-Agent": WIKIPEDIA_USER_AGENT}
-            async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(cover_url, headers=headers)
-                if resp.status_code == 200 and len(resp.content) > 500:
-                    content_type = resp.headers.get("content-type", "image/jpeg").lower()
-                    ext = ".png" if "png" in content_type else (".webp" if "webp" in content_type else ".jpg")
-                    save_path = COVERS_CACHE_DIR / f"{file_hash}{ext}"
-                    save_path.write_bytes(resp.content)
-                    if request.method == "HEAD":
-                        return Response(status_code=200, media_type=content_type, headers={"Cache-Control": "public, max-age=604800", "Content-Length": str(len(resp.content))})
-                    return FileResponse(save_path, media_type=content_type, headers={"Cache-Control": "public, max-age=604800"})
+                if resp.status_code == 200:
+                    verified = _detect_verified_image(resp.content)
+                    if verified:
+                        ext, mime_type = verified
+                        save_path = COVERS_CACHE_DIR / f"{file_hash}{ext}"
+                        save_path.write_bytes(resp.content)
+                        if request.method == "HEAD":
+                            return Response(status_code=200, media_type=mime_type, headers={"Cache-Control": "public, max-age=604800", "Content-Length": str(len(resp.content))})
+                        return FileResponse(save_path, media_type=mime_type, headers={"Cache-Control": "public, max-age=604800"})
         except Exception as e:
             print(f"[Cover Art Cache Error for {title}]: {e}")
 
-    # 4. If Wikipedia had no image, try secondary fallback URL
-    if fallback_url and fallback_url.startswith("http"):
+    # 4. If primary cover lookup had no image, try allowlisted secondary fallback URL
+    if fallback_url:
         try:
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, verify=False) as client:
-                f_resp = await client.get(fallback_url, headers={"User-Agent": WIKIPEDIA_USER_AGENT})
-                if f_resp.status_code == 200 and len(f_resp.content) > 500:
-                    c_type = f_resp.headers.get("content-type", "image/png").lower()
-                    ext = ".jpg" if "jpeg" in c_type or "jpg" in c_type else ".png"
-                    save_path = COVERS_CACHE_DIR / f"{file_hash}{ext}"
-                    save_path.write_bytes(f_resp.content)
-                    if request.method == "HEAD":
-                        return Response(status_code=200, media_type=c_type, headers={"Cache-Control": "public, max-age=604800", "Content-Length": str(len(f_resp.content))})
-                    return FileResponse(save_path, media_type=c_type, headers={"Cache-Control": "public, max-age=604800"})
+            safe_fallback = validate_url(fallback_url, allow_loopback=False, allowed_hosts=ALLOWED_COVER_HOSTS)
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+                f_resp = await client.get(safe_fallback, headers={"User-Agent": WIKIPEDIA_USER_AGENT})
+                if f_resp.status_code == 200:
+                    verified = _detect_verified_image(f_resp.content)
+                    if verified:
+                        ext, mime_type = verified
+                        save_path = COVERS_CACHE_DIR / f"{file_hash}{ext}"
+                        save_path.write_bytes(f_resp.content)
+                        if request.method == "HEAD":
+                            return Response(status_code=200, media_type=mime_type, headers={"Cache-Control": "public, max-age=604800", "Content-Length": str(len(f_resp.content))})
+                        return FileResponse(save_path, media_type=mime_type, headers={"Cache-Control": "public, max-age=604800"})
         except Exception:
             pass
 

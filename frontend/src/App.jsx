@@ -14,7 +14,7 @@ import InitialSetupWizardModal from './components/InitialSetupWizardModal';
 import RomCompressorModal from './components/RomCompressorModal';
 import {
   fetchGames, fetchPlatforms, fetchGenres, fetchCatalogFilters, fetchDownloads,
-  fetchInstalledGames, startDownload, toggleFavorite, fetchFavoritesCount,
+  fetchInstalledGames, startDownload, startBundleDownload, toggleFavorite, fetchFavoritesCount,
   fetchSetupStatus, importAndDownloadMirror, fetchMirrorSources, fetchProviders,
   syncTheGamesDbPlatform, syncAllTheGamesDbPlatforms
 } from './services/api';
@@ -42,6 +42,7 @@ export default function App() {
   const [selectedDecade, setSelectedDecade] = useState('ALL');
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [parsedSearchFilters, setParsedSearchFilters] = useState(null);
   const [sort, setSort] = useState('rating_desc');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(24);
@@ -144,6 +145,7 @@ export default function App() {
       setGames(data.games || []);
       setTotalPages(data.total_pages || 1);
       setTotalGamesCount(data.total || 0);
+      setParsedSearchFilters(data.parsed_filters || null);
     } catch (err) {
       if (err?.name === 'AbortError') return;
       console.error('Failed to load games:', err);
@@ -284,7 +286,10 @@ export default function App() {
 
   const handleSearchChange = (term) => {
     setSearchTerm(term);
-    if (!term) setDebouncedSearch('');
+    if (!term) {
+      setDebouncedSearch('');
+      setParsedSearchFilters(null);
+    }
     setPage(1);
   };
 
@@ -304,6 +309,7 @@ export default function App() {
     setSelectedDecade('ALL');
     setSearchTerm('');
     setDebouncedSearch('');
+    setParsedSearchFilters(null);
     setPage(1);
   };
 
@@ -427,6 +433,26 @@ export default function App() {
     }
   };
 
+  const handleStartBundleDownload = async (game, bundle, destinationTarget = null) => {
+    if (!game || !bundle?.items?.length) return;
+    try {
+      const res = await startBundleDownload({
+        game_id: game.id,
+        destination_target: destinationTarget,
+        items: bundle.items,
+      });
+      const count = res?.queued_count || bundle.items.length;
+      const destLabel = res?.destination_label;
+      const destSuffix = destLabel && destLabel !== 'Local Drive' ? ` → ${destLabel}` : '';
+      showNotification(`Queued ${count} bundle files (1 at a time) for ${game.title}${destSuffix}`);
+      setIsDownloadsOpen(true);
+      await loadDownloads();
+    } catch (err) {
+      console.error(err);
+      showNotification(`Failed to queue bundle: ${err.message}`, true);
+    }
+  };
+
   const handleGameImported = (importedGame) => {
     loadGames();
     loadPlatforms();
@@ -545,6 +571,38 @@ export default function App() {
               onSelectDecade={(v) => { setSelectedDecade(v); setPage(1); }}
             />
 
+            {parsedSearchFilters && (parsedSearchFilters.platform || parsedSearchFilters.genre) && (
+              <div className="mb-4 px-3.5 py-2 rounded-2xl bg-cyan-950/35 border border-cyan-500/30 flex items-center justify-between gap-2 flex-wrap text-xs">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[11px] font-mono uppercase tracking-wider text-cyan-300 font-bold">
+                    Smart Search Filter:
+                  </span>
+                  {parsedSearchFilters.platform && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 font-semibold">
+                      Console: {parsedSearchFilters.platform_label || parsedSearchFilters.platform}
+                    </span>
+                  )}
+                  {parsedSearchFilters.genre && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-200 border border-violet-500/40 font-semibold">
+                      Genre: {parsedSearchFilters.genre}
+                    </span>
+                  )}
+                  {parsedSearchFilters.remaining_search && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-200 border border-white/10 font-mono text-[11px]">
+                      Title: &ldquo;{parsedSearchFilters.remaining_search}&rdquo;
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSearchChange('')}
+                  className="text-[11px] text-slate-300 hover:text-white underline cursor-pointer"
+                >
+                  Clear Search
+                </button>
+              </div>
+            )}
+
             <GameGrid
               games={games}
               onSelectGame={(g) => setSelectedGame(g)}
@@ -639,6 +697,38 @@ export default function App() {
               onSelectDecade={(v) => { setSelectedDecade(v); setPage(1); }}
             />
 
+            {parsedSearchFilters && (parsedSearchFilters.platform || parsedSearchFilters.genre) && (
+              <div className="mb-4 px-3.5 py-2 rounded-2xl bg-cyan-950/35 border border-cyan-500/30 flex items-center justify-between gap-2 flex-wrap text-xs">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[11px] font-mono uppercase tracking-wider text-cyan-300 font-bold">
+                    Smart Search Filter:
+                  </span>
+                  {parsedSearchFilters.platform && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-500/40 font-semibold">
+                      Console: {parsedSearchFilters.platform_label || parsedSearchFilters.platform}
+                    </span>
+                  )}
+                  {parsedSearchFilters.genre && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-violet-500/20 text-violet-200 border border-violet-500/40 font-semibold">
+                      Genre: {parsedSearchFilters.genre}
+                    </span>
+                  )}
+                  {parsedSearchFilters.remaining_search && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-200 border border-white/10 font-mono text-[11px]">
+                      Title: &ldquo;{parsedSearchFilters.remaining_search}&rdquo;
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSearchChange('')}
+                  className="text-[11px] text-slate-300 hover:text-white underline cursor-pointer"
+                >
+                  Clear Search
+                </button>
+              </div>
+            )}
+
             <GameGrid
               games={games}
               onSelectGame={(g) => setSelectedGame(g)}
@@ -693,6 +783,7 @@ export default function App() {
         game={selectedGame}
         onClose={() => setSelectedGame(null)}
         onStartDownload={handleStartDownload}
+        onStartBundleDownload={handleStartBundleDownload}
         onToggleFavorite={handleToggleFavorite}
         onGameUpdated={(updated) => {
           setSelectedGame(updated);

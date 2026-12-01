@@ -1,9 +1,22 @@
+import hashlib
 import httpx
 import xml.etree.ElementTree as ET
 import urllib.parse
 from typing import List, Dict, Any, Optional
 from .base import BaseSearchProvider
 from ...services.mirror_resolver import title_matches_game
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(float(str(val).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _stable_torznab_id(provider_id: str, title: str, url: Optional[str]) -> str:
+    digest = hashlib.sha256(f"{provider_id}:{title}:{url or ''}".encode("utf-8")).hexdigest()[:12]
+    return f"torznab-{digest}"
 
 class TorznabSearchProvider(BaseSearchProvider):
     def __init__(self, provider_id: str, name: str, endpoint_url: str, api_key: str = "", is_enabled: bool = True):
@@ -86,34 +99,41 @@ class TorznabSearchProvider(BaseSearchProvider):
                             items = channel.get("item", []) if isinstance(channel, dict) else data.get("items", [])
 
                         for item in items:
-                            title = item.get("title", "Unknown Title")
-                            matched, m_score = title_matches_game(query, title, platform=platform, strict=True)
-                            if not matched:
+                            if not isinstance(item, dict):
                                 continue
-                            magnet = item.get("magneturl") or item.get("link") if str(item.get("link", "")).startswith("magnet:") else None
-                            torrent_url = item.get("enclosure", {}).get("@url") or item.get("link") if not magnet else None
-                            size_bytes = int(item.get("size", 0) or 0)
-                            size_mb = round(size_bytes / (1024 * 1024), 2) if size_bytes > 0 else 0.0
-                            seeders = int(item.get("seeders", 0) or 0)
-                            
-                            results.append({
-                                "id": f"torznab-{abs(hash(title))%1000000}",
-                                "title": title,
-                                "platform": platform,
-                                "platform_name": platform,
-                                "source": f"{self.name} (Torznab)",
-                                "source_id": self.provider_id,
-                                "source_name": self.name,
-                                "direct_download_url": None,
-                                "magnet_uri": magnet,
-                                "torrent_url": torrent_url,
-                                "file_size_mb": size_mb,
-                                "seeders": seeders,
-                                "leechers": int(item.get("peers", 0) or 0),
-                                "match_score": m_score,
-                                "description": f"Retrieved via custom Torznab feed ({self.name}).",
-                                "year": None
-                            })
+                            try:
+                                title = str(item.get("title") or "Unknown Title").strip()
+                                matched, m_score = title_matches_game(query, title, platform=platform, strict=True)
+                                if not matched:
+                                    continue
+                                raw_link = str(item.get("link") or "").strip()
+                                magnet = item.get("magneturl") or (raw_link if raw_link.startswith("magnet:") else None)
+                                enc = item.get("enclosure") if isinstance(item.get("enclosure"), dict) else {}
+                                torrent_url = (enc.get("@url") or raw_link or None) if not magnet else None
+                                size_bytes = _safe_int(item.get("size"), 0)
+                                size_mb = round(size_bytes / (1024 * 1024), 2) if size_bytes > 0 else 0.0
+                                seeders = _safe_int(item.get("seeders"), 0)
+
+                                results.append({
+                                    "id": _stable_torznab_id(self.provider_id, title, magnet or torrent_url),
+                                    "title": title,
+                                    "platform": platform,
+                                    "platform_name": platform,
+                                    "source": f"{self.name} (Torznab)",
+                                    "source_id": self.provider_id,
+                                    "source_name": self.name,
+                                    "direct_download_url": None,
+                                    "magnet_uri": magnet,
+                                    "torrent_url": torrent_url,
+                                    "file_size_mb": size_mb,
+                                    "seeders": seeders,
+                                    "leechers": _safe_int(item.get("peers"), 0),
+                                    "match_score": m_score,
+                                    "description": f"Retrieved via custom Torznab feed ({self.name}).",
+                                    "year": None,
+                                })
+                            except Exception:
+                                continue
                         return results
                     except Exception:
                         pass
@@ -145,16 +165,16 @@ class TorznabSearchProvider(BaseSearchProvider):
                                 if name == "magneturl":
                                     magnet_uri = val
                                 elif name == "seeders":
-                                    seeders = int(val) if val and val.isdigit() else 0
+                                    seeders = _safe_int(val, 0)
                                 elif name == "peers":
-                                    leechers = int(val) if val and val.isdigit() else 0
+                                    leechers = _safe_int(val, 0)
                                 elif name == "size" and not size_bytes:
-                                    size_bytes = int(val) if val and val.isdigit() else 0
+                                    size_bytes = _safe_int(val, 0)
 
                             size_mb = round(size_bytes / (1024 * 1024), 2) if size_bytes > 0 else 0.0
 
                             results.append({
-                                "id": f"torznab-{abs(hash(title))%1000000}",
+                                "id": _stable_torznab_id(self.provider_id, title, magnet_uri or torrent_url),
                                 "title": title,
                                 "platform": platform,
                                 "platform_name": platform,

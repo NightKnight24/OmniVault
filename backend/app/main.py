@@ -1,6 +1,17 @@
 import os
 from pathlib import Path
 from contextlib import asynccontextmanager
+
+# Ensure standard TLS CA bundle is configured on macOS & bundled environments
+if not os.environ.get("SSL_CERT_FILE"):
+    if Path("/etc/ssl/cert.pem").exists():
+        os.environ.setdefault("SSL_CERT_FILE", "/etc/ssl/cert.pem")
+    else:
+        try:
+            import certifi
+            os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+        except Exception:
+            pass
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -28,14 +39,20 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="OmniVault API",
     description="ROM Finder, Metadata Catalog & Download Manager",
-    version="2.1.7",
+    version="2.1.8",
     lifespan=lifespan
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[
+        "http://127.0.0.1:19842",
+        "http://localhost:19842",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -64,6 +81,19 @@ app.include_router(covers.router)
 def health_check():
     return {"status": "ok", "app": "OmniVault"}
 
+_SECRET_SETTING_MARKERS = (
+    "key",
+    "token",
+    "secret",
+    "password",
+    "oauth",
+    "refresh",
+    "rclone",
+    "credential",
+    "cloud_storage",
+)
+
+
 @app.get("/api/settings")
 def get_settings():
     conn = get_db_connection()
@@ -71,7 +101,16 @@ def get_settings():
     cursor.execute("SELECT key, value FROM settings")
     rows = cursor.fetchall()
     conn.close()
-    return {r["key"]: r["value"] for r in rows}
+    sanitized = {}
+    for r in rows:
+        k = str(r["key"])
+        v = r["value"]
+        k_low = k.lower()
+        if any(marker in k_low for marker in _SECRET_SETTING_MARKERS):
+            sanitized[k] = "***configured***" if str(v or "").strip() else ""
+        else:
+            sanitized[k] = v
+    return sanitized
 
 # Mount frontend build if available for single-command desktop serving
 if FRONTEND_DIST.exists():

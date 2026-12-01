@@ -22,7 +22,16 @@ def _parse_config(raw: Optional[str]) -> Dict[str, Any]:
         return {}
 
 
-def get_all_providers() -> List[Dict[str, Any]]:
+def _mask_secret(raw: Optional[str]) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if len(val) >= 4:
+        return f"••••{val[-4:]}"
+    return "••••"
+
+
+def get_all_providers(include_secrets: bool = False) -> List[Dict[str, Any]]:
     """Returns all user-configured BYOS search indexers & torrent feeds."""
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -33,16 +42,20 @@ def get_all_providers() -> List[Dict[str, Any]]:
     providers_list: List[Dict[str, Any]] = []
     for r in rows:
         cfg_raw = r["config_json"] if "config_json" in r.keys() else "{}"
-        providers_list.append({
+        raw_key = (r["api_key"] or "") if "api_key" in r.keys() else ""
+        entry = {
             "id": r["id"],
             "name": r["name"],
             "type": r["type"],
             "endpoint_url": r["endpoint_url"],
-            "api_key": r["api_key"],
+            "api_key": raw_key if include_secrets else "",
+            "has_api_key": bool(raw_key.strip()),
+            "api_key_masked": _mask_secret(raw_key),
             "config": _parse_config(cfg_raw),
             "is_enabled": bool(r["is_enabled"]),
             "is_builtin": False,
-        })
+        }
+        providers_list.append(entry)
     return providers_list
 
 
@@ -169,6 +182,11 @@ def add_custom_provider(
     final_id = (provider_id.strip() if provider_id else None) or existing_id or f"prov-{uuid.uuid4().hex[:8]}"
 
     if existing_id:
+        if not cleaned_key:
+            cursor.execute("SELECT api_key FROM custom_providers WHERE id = ?", (existing_id,))
+            prev_row = cursor.fetchone()
+            if prev_row and prev_row["api_key"]:
+                cleaned_key = str(prev_row["api_key"]).strip()
         cursor.execute(
             """
             UPDATE custom_providers
@@ -194,6 +212,8 @@ def add_custom_provider(
         "name": cleaned_name,
         "type": ptype,
         "endpoint_url": cleaned_url,
+        "has_api_key": bool(cleaned_key),
+        "api_key_masked": _mask_secret(cleaned_key),
         "config": cfg_dict,
         "is_enabled": bool(enabled_int),
         "is_builtin": False,

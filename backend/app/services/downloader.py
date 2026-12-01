@@ -19,6 +19,7 @@ CURRENT_DOWNLOAD_ID: Optional[str] = None
 QUEUE_PAUSED: bool = False
 QUEUE_EVENT: Optional[asyncio.Event] = None
 QUEUE_WORKER_TASK: Optional[asyncio.Task] = None
+MAX_FAILOVER_DEPTH = 3
 
 _FAILED_MIRROR_URLS: Dict[str, float] = {}
 _FAILED_URL_TTL = 1800.0
@@ -121,13 +122,63 @@ def extract_and_resolve_rom_file(archive_path: Path, game_title: str = "", platf
     if extract_dir != dest_dir:
         extract_dir.mkdir(parents=True, exist_ok=True)
 
+def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> List[str]:
+    """Extracts ZIP members only after rejecting symlinks and path-traversal entries (Zip-Slip protection)."""
+    import stat
+    import zipfile
+
+    base = extract_dir.resolve()
+    extracted: List[str] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        safe_members = []
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == stat.S_IFLNK:
+                raise ValueError(f"Unsafe symlink entry in archive: {info.filename}")
+            member_name = info.filename
+            if not member_name or member_name.startswith(("/", "\\")) or ".." in Path(member_name).parts:
+                raise ValueError(f"Unsafe traversal path in archive: {member_name}")
+            target_path = (base / member_name).resolve()
+            if target_path != base and not target_path.is_relative_to(base):
+                raise ValueError(f"Archive entry escapes target directory: {member_name}")
+            safe_members.append(info)
+        for info in safe_members:
+            zf.extract(info, base)
+            extracted.append(info.filename)
+    return extracted
+
+
+def _safe_extract_7z(archive_path: Path, extract_dir: Path, bin_cmd: str) -> List[str]:
+    """Inspects 7z/RAR archive members with `7z l -slt` before extracting to prevent path traversal."""
+    base = extract_dir.resolve()
+    list_res = subprocess.run([bin_cmd, "l", "-slt", str(archive_path)], capture_output=True, text=True, check=False)
+    if list_res.returncode != 0:
+        raise RuntimeError(f"Archive listing failed: {(list_res.stderr or list_res.stdout or '').strip()[:200]}")
+
+    listed_paths: List[str] = []
+    for line in list_res.stdout.splitlines():
+        if line.startswith("Path = "):
+            entry = line[7:].strip()
+            if entry == str(archive_path):
+                continue
+            if entry.startswith(("/", "\\")) or ".." in Path(entry).parts:
+                raise ValueError(f"Unsafe traversal path in archive: {entry}")
+            target = (base / entry).resolve()
+            if target != base and not target.is_relative_to(base):
+                raise ValueError(f"Archive entry escapes target directory: {entry}")
+            listed_paths.append(entry)
+
+    ext_res = subprocess.run([bin_cmd, "x", "-y", f"-o{base}", str(archive_path)], capture_output=True, text=True, check=False)
+    if ext_res.returncode != 0:
+        raise RuntimeError(f"Extraction failed: {(ext_res.stderr or ext_res.stdout or '').strip()[:200]}")
+    return listed_paths
+
+
     # 1. Perform extraction if archive
     extracted_successfully = False
     if ext == ".zip":
         try:
-            import zipfile
-            with zipfile.ZipFile(archive_path, 'r') as zf:
-                zf.extractall(extract_dir)
+            _safe_extract_zip(archive_path, extract_dir)
             extracted_successfully = True
         except Exception as ze:
             print(f"[AutoExtract Zip Error] {ze}")
@@ -142,9 +193,8 @@ def extract_and_resolve_rom_file(archive_path: Path, game_title: str = "", platf
                 cmd = next((c for c in win_7z if os.path.exists(c)), shutil.which("7z.exe") or shutil.which("7z") or "7z")
             else:
                 cmd = "/opt/homebrew/bin/7z" if os.path.exists("/opt/homebrew/bin/7z") else "7z"
-            res = subprocess.run([cmd, "x", "-y", f"-o{extract_dir}", str(archive_path)], capture_output=True, check=False)
-            if res.returncode == 0:
-                extracted_successfully = True
+            _safe_extract_7z(archive_path, extract_dir, cmd)
+            extracted_successfully = True
         except Exception as se:
             print(f"[AutoExtract 7z/rar Error] {se}")
 
@@ -261,12 +311,17 @@ async def download_torrent_worker(
     game_title: str = "",
     platform: str = "",
     dest_meta: Optional[Dict[str, Any]] = None,
+    tried_urls: Optional[set] = None,
+    failover_depth: int = 0,
 ):
     """
     Native BitTorrent Downloader using aria2c with automatic public DHT, trackers,
-    progress parsing, auto-extraction, and mirror failover.
+    progress parsing, auto-extraction, and bounded mirror failover.
     """
     proc = None
+    seen_urls = set(tried_urls or ())
+    if magnet_or_torrent:
+        seen_urls.add(magnet_or_torrent)
     try:
         from .realdebrid_service import is_realdebrid_active, resolve_magnet
         if is_realdebrid_active() and magnet_or_torrent.startswith("magnet:"):
@@ -282,17 +337,23 @@ async def download_torrent_worker(
             update_db_download(download_id, rd_state)
             rd_res = await resolve_magnet(magnet_or_torrent)
             if rd_res and rd_res.get("download"):
-                rd_name = rd_res.get("filename") or (f"{game_title}.zip" if game_title else "rom_archive.zip")
-                rd_dest = dest_dir / rd_name
-                print(f"[Real-Debrid] Resolved cached magnet to CDN: {rd_name}")
-                return await download_file_worker(
-                    download_id,
-                    rd_res["download"],
-                    rd_dest,
-                    game_title=game_title,
-                    platform=platform,
-                    dest_meta=dest_meta,
-                )
+                rd_dl = rd_res["download"]
+                if rd_dl not in seen_urls and failover_depth < MAX_FAILOVER_DEPTH:
+                    raw_rd_name = os.path.basename(rd_res.get("filename") or "") or (f"{game_title}.zip" if game_title else "rom_archive.zip")
+                    rd_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_rd_name).strip(" .") or "rom_archive.zip"
+                    rd_dest = dest_dir / rd_name
+                    seen_urls.add(rd_dl)
+                    print(f"[Real-Debrid] Resolved cached magnet to CDN: {rd_name}")
+                    return await download_file_worker(
+                        download_id,
+                        rd_dl,
+                        rd_dest,
+                        game_title=game_title,
+                        platform=platform,
+                        dest_meta=dest_meta,
+                        tried_urls=seen_urls,
+                        failover_depth=failover_depth + 1,
+                    )
 
         if sys.platform == "win32":
             win_candidates = [
@@ -324,8 +385,7 @@ async def download_torrent_worker(
             "udp://opentracker.i2p.rocks:6969/announce",
             "udp://tracker.torrent.eu.org:451/announce",
             "udp://open.stealth.si:80/announce",
-            "udp://explodie.org:6969/announce",
-            "http://tracker.openbittorrent.com:80/announce"
+            "udp://explodie.org:6969/announce"
         ]
         tracker_arg = f"--bt-tracker={','.join(trackers)}"
 
@@ -341,7 +401,6 @@ async def download_torrent_worker(
             "--dht-entry-point=dht.transmissionbt.com:6881",
             "--dht-entry-point6=dht.transmissionbt.com:6881",
             "--bt-enable-lpd=true",
-            "--check-certificate=false",
             "--follow-torrent=mem",
             tracker_arg,
             magnet_or_torrent
@@ -477,17 +536,36 @@ async def download_torrent_worker(
         return
     except Exception as e:
         print(f"[Torrent Downloader Error]: {e}")
-        # Automatic mirror failover to direct CDN if available
-        if game_title and platform:
+        mark_url_failed(magnet_or_torrent)
+        # Bounded automatic mirror failover to direct CDN if available
+        if failover_depth < MAX_FAILOVER_DEPTH and game_title and platform:
             try:
                 from .mirror_resolver import mirror_resolver
                 mirrors = await mirror_resolver.get_rom_mirrors(game_title, platform)
-                direct_candidates = [m for m in mirrors if m.get("is_direct") and not (m.get("direct_url") or "").startswith("magnet:")]
+                direct_candidates = [
+                    m for m in mirrors
+                    if m.get("is_direct")
+                    and m.get("direct_url")
+                    and m.get("direct_url") not in seen_urls
+                    and not str(m.get("direct_url")).startswith("magnet:")
+                ]
                 if direct_candidates:
                     working_url = direct_candidates[0]["direct_url"]
-                    dest_path = dest_dir / (direct_candidates[0].get("filename") or f"{game_title}.zip")
+                    raw_fn = os.path.basename(str(direct_candidates[0].get("filename") or "")) or f"{game_title}.zip"
+                    safe_fn = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_fn).strip(" .") or "rom_archive.zip"
+                    dest_path = dest_dir / safe_fn
+                    seen_urls.add(working_url)
                     print(f"[Torrent Failover] Falling back to direct CDN: {working_url}")
-                    return await download_file_worker(download_id, working_url, dest_path, game_title=game_title, platform=platform, dest_meta=dest_meta)
+                    return await download_file_worker(
+                        download_id,
+                        working_url,
+                        dest_path,
+                        game_title=game_title,
+                        platform=platform,
+                        dest_meta=dest_meta,
+                        tried_urls=seen_urls,
+                        failover_depth=failover_depth + 1,
+                    )
             except Exception as fe:
                 print(f"[Torrent Failover Error]: {fe}")
 
@@ -637,7 +715,7 @@ async def download_file_worker(
         if downloaded > 0:
             headers["Range"] = f"bytes={downloaded}-"
             
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
             async with client.stream("GET", url, headers=headers) as response:
                 if response.status_code in (200, 206):
                     c_type = response.headers.get("Content-Type", "").lower()
@@ -745,7 +823,7 @@ async def download_file_worker(
         if url and url != orig_url:
             mark_url_failed(url)
         # AUTOMATIC MIRROR / TORRENT FAILOVER (bounded, deduplicated & Base-Game-first)
-        if failover_depth < 5 and game_title and platform:
+        if failover_depth < MAX_FAILOVER_DEPTH and game_title and platform:
             try:
                 state = {
                     "status": "resolving_mirror",
@@ -792,7 +870,17 @@ async def download_file_worker(
                     ]
                     if torrent_candidates:
                         working_magnet = torrent_candidates[0]["direct_url"]
-                        return await download_torrent_worker(download_id, working_magnet, dest_path.parent, game_title=game_title, platform=platform, dest_meta=dest_meta)
+                        seen_urls.add(working_magnet)
+                        return await download_torrent_worker(
+                            download_id,
+                            working_magnet,
+                            dest_path.parent,
+                            game_title=game_title,
+                            platform=platform,
+                            dest_meta=dest_meta,
+                            tried_urls=seen_urls,
+                            failover_depth=failover_depth + 1,
+                        )
             except Exception as fe:
                 print(f"[Downloader Failover Error]: {fe}")
                 

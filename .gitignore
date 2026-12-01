@@ -51,5 +51,9 @@ Icon?
 *.log
 /tmp/
 .storage_config.json
+.env
+.env.*
+*.pem
+*.key
 *.swp
 *.swo

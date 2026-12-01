@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
+import argparse
 import os
-import sys
+import re
 import shutil
 import sqlite3
-import re
+import sys
+from datetime import datetime
 from pathlib import Path
 
 PLATFORM_NAMES = {
@@ -47,17 +49,18 @@ PLATFORM_NAMES = {
     "WonderSwanColor": "WonderSwan Color"
 }
 
-def clean_database(db_path: Path):
-    print(f"=== Cleaning and Aligning OmniVault Catalog in {db_path} ===")
+_JUNK_ARCADE_RE = re.compile(
+    r"\b(?:bios|device|sample|hardware test|test rom|diagnostic|poker|mahjong|slot|cherry master|roulette|jukebox|laserdisc)\b",
+    re.IGNORECASE,
+)
+
+
+def clean_database(db_path: Path, apply_changes: bool = False):
+    mode_label = "APPLY" if apply_changes else "DRY-RUN"
+    print(f"=== Cleaning and Aligning OmniVault Catalog [{mode_label}] in {db_path} ===")
     if not db_path.exists():
         print(f"Error: {db_path} does not exist!")
         return
-
-    # Backup original
-    backup_path = db_path.with_name("vault.db.bak")
-    if not backup_path.exists():
-        print(f"-> Creating safe backup at {backup_path}...")
-        shutil.copy2(db_path, backup_path)
 
     conn = sqlite3.connect(db_path)
     cur = conn.cursor()
@@ -66,33 +69,41 @@ def clean_database(db_path: Path):
     initial_count = cur.fetchone()[0]
     print(f"Initial game count: {initial_count:,}")
 
-    # 1. Clean Arcade junk entries
-    print("-> Identifying and purging non-game MAME raw ROM codes, BIOS dumps, and slot sets...")
+    # 1. Identify non-game MAME raw ROM codes, BIOS dumps, and gambling sets
+    print("-> Identifying non-game MAME raw ROM codes, BIOS dumps, and slot sets...")
     cur.execute("SELECT id, title FROM games WHERE platform = 'Arcade'")
     arcade_rows = cur.fetchall()
     junk_arcade_ids = []
-    
+
     for gid, title in arcade_rows:
-        # Short 8-char codes without spaces (e.g. 3b1, 3c505, 11beat)
-        if len(title) <= 8 and ' ' not in title:
-            junk_arcade_ids.append(gid)
-            continue
-        
-        low = title.lower()
-        # BIOS, hardware tests, slot machines, mahjong, poker
-        if any(k in low for k in ['bios', 'device', 'sample', 'test', 'poker', 'mahjong', 'slot', 'cherry master', 'roulette', 'juke', 'laserdisc']):
+        if len(title) <= 8 and " " not in title:
             junk_arcade_ids.append(gid)
             continue
 
-        letters = re.findall(r'[a-zA-Z]', title)
+        if _JUNK_ARCADE_RE.search(title):
+            junk_arcade_ids.append(gid)
+            continue
+
+        letters = re.findall(r"[a-zA-Z]", title)
         if len(letters) < 3:
             junk_arcade_ids.append(gid)
             continue
 
-        # Hardware part numbers like 3B2 300, 32X Scd, 24 150
-        if re.match(r'^[0-9]+[A-Za-z0-9\s\-_]+$', title) and len(letters) <= 3:
+        if re.match(r"^[0-9]+[A-Za-z0-9\s\-_]+$", title) and len(letters) <= 3:
             junk_arcade_ids.append(gid)
             continue
+
+    print(f"-> Matched {len(junk_arcade_ids):,} MAME junk rows from Arcade catalog.")
+
+    if not apply_changes:
+        print("-> Dry-run mode active. Re-run with --apply to modify the database (creates timestamped backup first).")
+        conn.close()
+        return
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = db_path.with_name(f"{db_path.name}.bak.{stamp}")
+    print(f"-> Creating timestamped backup at {backup_path}...")
+    shutil.copy2(db_path, backup_path)
 
     if junk_arcade_ids:
         cur.executemany("DELETE FROM games WHERE id = ?", [(i,) for i in junk_arcade_ids])
@@ -105,8 +116,8 @@ def clean_database(db_path: Path):
     DELETE FROM games WHERE id NOT IN (
         SELECT id FROM (
             SELECT id, ROW_NUMBER() OVER (
-                PARTITION BY platform, LOWER(TRIM(title)) 
-                ORDER BY 
+                PARTITION BY platform, LOWER(TRIM(title))
+                ORDER BY
                     CASE WHEN direct_download_url IS NOT NULL AND direct_download_url NOT LIKE '%archive.org%' THEN 1 ELSE 2 END,
                     CASE WHEN box_art_2d IS NOT NULL THEN 1 ELSE 2 END,
                     CASE WHEN rating > 0 THEN 1 ELSE 2 END,
@@ -120,18 +131,12 @@ def clean_database(db_path: Path):
     conn.commit()
     print(f"-> Removed {deduped:,} duplicate game rows.")
 
-    # 3. Clean out dead Archive.org URLs and fake BitTorrent magnet hashes
-    print("-> Clearing non-working Archive.org URLs (allowing Torrentio on-demand resolver to fetch live mirrors)...")
+    # 3. Clean out dead Archive.org direct URLs (preserving valid user magnet links)
+    print("-> Clearing legacy Archive.org direct URLs...")
     cur.execute("UPDATE games SET direct_download_url = NULL WHERE direct_download_url LIKE '%archive.org%'")
     cleaned_archive_urls = cur.rowcount
     conn.commit()
-    print(f"-> Cleared {cleaned_archive_urls:,} dead Archive.org URLs.")
-
-    print("-> Clearing synthetic fake BitTorrent magnet links...")
-    cur.execute("UPDATE games SET magnet_uri = NULL WHERE magnet_uri LIKE 'magnet:?xt=urn:btih:%'")
-    cleaned_magnets = cur.rowcount
-    conn.commit()
-    print(f"-> Cleared {cleaned_magnets:,} fake magnet hashes.")
+    print(f"-> Cleared {cleaned_archive_urls:,} legacy Archive.org URLs.")
 
     # 4. Standardize platform display names
     print("-> Standardizing platform display names across all consoles...")
@@ -149,12 +154,16 @@ def clean_database(db_path: Path):
     for row in cur.fetchall():
         print(f"  • {row[1]} ({row[0]}): {row[2]:,} games")
 
-    # 6. VACUUM to shrink file size and re-index SQLite B-trees
     print("\n-> Running VACUUM to optimize database pages and indexing...")
     conn.execute("VACUUM")
     conn.close()
     print("-> Database optimization complete!")
 
+
 if __name__ == "__main__":
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/Volumes/ROMS/OmniVault-Source/backend/data/vault.db")
-    clean_database(target)
+    default_db = Path(__file__).resolve().parents[2] / "data" / "vault.db"
+    parser = argparse.ArgumentParser(description="Clean and align OmniVault catalog database.")
+    parser.add_argument("db_path", nargs="?", default=str(default_db), help="Path to SQLite vault.db")
+    parser.add_argument("--apply", action="store_true", help="Apply cleanup changes (defaults to dry-run)")
+    args = parser.parse_args()
+    clean_database(Path(args.db_path), apply_changes=args.apply)

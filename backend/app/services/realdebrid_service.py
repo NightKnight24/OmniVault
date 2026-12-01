@@ -105,7 +105,7 @@ async def refresh_supported_hoster_domains(api_key: Optional[str] = None) -> Lis
     if api_key:
         headers["Authorization"] = f"Bearer {api_key.strip()}"
     try:
-        async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.get(f"{RD_API_BASE}/hosts/domains", headers=headers)
             if resp.status_code == 200:
                 raw = resp.json()
@@ -219,7 +219,7 @@ async def test_realdebrid_key(api_key: Optional[str] = None) -> Dict[str, Any]:
         return {"status": "error", "verified": False, "message": "No Real-Debrid API token provided."}
 
     try:
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(
                 f"{RD_API_BASE}/user",
                 headers={"Authorization": f"Bearer {key}"},
@@ -343,7 +343,7 @@ async def check_hoster_link(url: str) -> Dict[str, Any]:
     res_out: Dict[str, Any] = {"status": "unknown"}
     should_cache = False
     try:
-        async with httpx.AsyncClient(timeout=3.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=3.0) as client:
             resp = await client.post(
                 f"{RD_API_BASE}/unrestrict/check",
                 headers={"Authorization": f"Bearer {key}"},
@@ -361,7 +361,10 @@ async def check_hoster_link(url: str) -> Dict[str, Any]:
                         "host": str(data.get("host") or "").strip(),
                     }
                 should_cache = True
-            elif resp.status_code in (400, 404, 410, 503):
+            elif resp.status_code == 503:
+                res_out = {"status": "unknown", "reason": "http_503"}
+                should_cache = False
+            elif resp.status_code in (400, 404, 410):
                 reason = f"http_{resp.status_code}"
                 try:
                     err_body = resp.json()

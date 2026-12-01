@@ -394,7 +394,7 @@ def scrape_and_populate_full_library(db_path: Path, max_per_system: Optional[int
     Scrapes the UNLIMITED complete library across all consoles from Archive.org preservation archives.
     Extracts every clean 1G1R title without limiting or truncating the catalog.
     """
-    ctx = ssl._create_unverified_context()
+    ctx = ssl.create_default_context()
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     

@@ -23,6 +23,7 @@ from ..services.realdebrid_service import (
     test_realdebrid_key,
 )
 from ..services.thegamesdb_service import get_thegamesdb_config, test_thegamesdb_key
+from ..services.url_validation import validate_url
 
 router = APIRouter(prefix="/api/mirrors", tags=["mirrors"])
 
@@ -150,6 +151,10 @@ async def test_single_source(payload: Dict[str, Any] = Body(...)):
     url = (payload.get("url") or "").strip()
     source_id = (payload.get("source_id") or "").strip()
     if url:
+        try:
+            url = validate_url(url, allow_loopback=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         return await mirror_resolver.check_url_health(
             url,
             source_id=source_id or "custom",
@@ -201,7 +206,7 @@ async def _check_provider_health(prov: Dict[str, Any]) -> Dict[str, Any]:
 async def test_all_sources():
     """Concurrently checks health & latency across all BYOS mirrors, torrent feeds, TheGamesDB, and Real-Debrid."""
     configured_mirrors = list_mirror_sources(enabled_only=False)
-    configured_providers = get_all_providers()
+    configured_providers = get_all_providers(include_secrets=True)
     tgdb_cfg = get_thegamesdb_config()
     rd_cfg = get_realdebrid_config()
 
@@ -283,6 +288,11 @@ async def import_and_download(payload: Dict[str, Any] = Body(...)):
 
     if not title or not direct_url:
         raise HTTPException(status_code=400, detail="title and direct_url are required")
+
+    try:
+        direct_url = validate_url(direct_url, allow_magnet=True, allow_loopback=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     is_torrent = direct_url.startswith("magnet:") or direct_url.lower().endswith(".torrent")
     if not is_torrent and is_hoster_url(direct_url) and not is_realdebrid_active():

@@ -80,7 +80,7 @@ def fetch_wikipedia_game_synopsis_sync(title: str, platform: str = "") -> Option
     # Strip publisher prefixes (Disney's, Tom Clancy's, LEGO, etc.) for better Wikipedia matching
     no_prefix = re.sub(r"^(Disney's|Tom Clancy's|Sid Meier's|LEGO)\s+", "", raw_clean, flags=re.I).strip()
 
-    ctx = ssl._create_unverified_context()
+    ctx = ssl.create_default_context()
     headers = {"User-Agent": "OmniVaultRetroPreservation/2.0 (https://omnivault.org; contact@omnivault.org) python-urllib/3.14"}
     
     candidates = [

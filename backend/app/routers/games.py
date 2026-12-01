@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Query, Body
 from typing import Optional, List, Dict, Any
 from ..database import ensure_games_extended_columns, get_db_connection, row_to_game_dict
 from ..scrapers.providers.manager import get_all_providers
-from ..services.mirror_resolver import mirror_resolver, list_mirror_sources
+from ..services.mirror_resolver import build_release_bundles, mirror_resolver, list_mirror_sources
 from ..services.realdebrid_service import get_supported_hoster_domains, is_realdebrid_active
 from ..services.thegamesdb_service import (
     TGDB_PLATFORM_DISPLAY_NAMES,
@@ -174,6 +174,240 @@ def _build_fts5_match_query(search_str: str) -> Optional[str]:
     if not tokens:
         return None
     return " ".join(f'"{t}"*' for t in tokens[:8])
+
+
+_STATIC_PLATFORM_PHRASES: Dict[str, str] = {
+    "nintendo switch 2": "Switch2",
+    "switch 2": "Switch2",
+    "switch2": "Switch2",
+    "nintendo switch": "Switch",
+    "switch": "Switch",
+    "nsw": "Switch",
+    "playstation 5": "PS5",
+    "ps5": "PS5",
+    "playstation 4": "PS4",
+    "ps4": "PS4",
+    "playstation 3": "PS3",
+    "ps3": "PS3",
+    "playstation 2": "PS2",
+    "ps2": "PS2",
+    "playstation 1": "PS1",
+    "playstation": "PS1",
+    "ps1": "PS1",
+    "psx": "PS1",
+    "playstation portable": "PSP",
+    "psp": "PSP",
+    "playstation vita": "PSVita",
+    "ps vita": "PSVita",
+    "psvita": "PSVita",
+    "xbox series x": "XboxSeriesX",
+    "xbox series s": "XboxSeriesX",
+    "xbox series": "XboxSeriesX",
+    "series x": "XboxSeriesX",
+    "xbox one": "XboxOne",
+    "xbone": "XboxOne",
+    "xbox 360": "Xbox360",
+    "xbox360": "Xbox360",
+    "xbox": "Xbox",
+    "super nintendo": "SNES",
+    "super famicom": "SNES",
+    "snes": "SNES",
+    "nintendo entertainment system": "NES",
+    "famicom": "NES",
+    "nes": "NES",
+    "nintendo 64": "N64",
+    "n64": "N64",
+    "gamecube": "GameCube",
+    "game cube": "GameCube",
+    "gcn": "GameCube",
+    "wii u": "WiiU",
+    "wiiu": "WiiU",
+    "wii": "Wii",
+    "nintendo 3ds": "3DS",
+    "3ds": "3DS",
+    "nintendo ds": "NDS",
+    "nds": "NDS",
+    "game boy advance": "GBA",
+    "gameboy advance": "GBA",
+    "gba": "GBA",
+    "game boy color": "GBC",
+    "gameboy color": "GBC",
+    "gbc": "GBC",
+    "game boy": "GB",
+    "gameboy": "GB",
+    "sega dreamcast": "Dreamcast",
+    "dreamcast": "Dreamcast",
+    "sega saturn": "Saturn",
+    "saturn": "Saturn",
+    "sega genesis": "Genesis",
+    "mega drive": "Genesis",
+    "megadrive": "Genesis",
+    "genesis": "Genesis",
+    "master system": "MasterSystem",
+    "sega cd": "SegaCD",
+    "game gear": "GameGear",
+    "arcade": "Arcade",
+    "mame": "Arcade",
+    "neo geo": "NeoGeo",
+    "neogeo": "NeoGeo",
+    "turbografx": "TG16",
+    "pc engine": "TG16",
+    "windows": "Windows",
+    "pc": "Windows",
+    "macos": "macOS",
+    "mac": "macOS",
+    "amiga": "Amiga",
+    "atari 2600": "Atari2600",
+    "atari 7800": "Atari7800",
+    "c64": "C64",
+    "commodore 64": "C64",
+}
+
+_STATIC_GENRE_PHRASES: Dict[str, str] = {
+    "role playing": "RPG",
+    "role-playing": "RPG",
+    "jrpg": "RPG",
+    "rpg": "RPG",
+    "survival horror": "Survival Horror",
+    "horror": "Horror",
+    "platformer": "Platformer",
+    "platform": "Platformer",
+    "fps": "Shooter",
+    "shmup": "Shooter",
+    "shooter": "Shooter",
+    "beat em up": "Fighting",
+    "brawler": "Fighting",
+    "fighting": "Fighting",
+    "action adventure": "Action-Adventure",
+    "action-adventure": "Action-Adventure",
+    "hack and slash": "Action",
+    "action": "Action",
+    "adventure": "Adventure",
+    "racing": "Racing",
+    "race": "Racing",
+    "sports": "Sports",
+    "strategy": "Strategy",
+    "flight simulator": "Flight Simulator",
+    "flight sim": "Flight Simulator",
+    "vehicle simulation": "Vehicle Simulation",
+    "life simulation": "Life Simulation",
+    "simulation": "Life Simulation",
+    "sim": "Vehicle Simulation",
+    "construction": "Construction & Management",
+    "management": "Construction & Management",
+    "puzzle": "Puzzle",
+    "rhythm": "Music",
+    "music": "Music",
+    "stealth": "Stealth",
+    "sandbox": "Sandbox",
+    "mmo": "MMO",
+    "family": "Family",
+    "party": "Party",
+    "board game": "Board",
+    "board": "Board",
+    "quiz": "Quiz",
+    "arcade": "Arcade",
+}
+
+
+def _get_smart_search_dicts(cursor) -> tuple:
+    cached = _META_CACHE.get("_smart_search_dicts")
+    if cached is not None:
+        return cached
+
+    plat_map: Dict[str, str] = {}
+    _resolve_canonical_platform(cursor, "Switch")
+    for k, v in _STATIC_PLATFORM_PHRASES.items():
+        canon_p = _resolve_canonical_platform(cursor, v)
+        if canon_p.lower() in _PLATFORM_CANONICAL_MAP:
+            plat_map[k] = canon_p
+    for code, canon in _PLATFORM_CANONICAL_MAP.items():
+        plat_map.setdefault(code, canon)
+    for code, disp in TGDB_PLATFORM_DISPLAY_NAMES.items():
+        canon = _resolve_canonical_platform(cursor, code)
+        if disp and canon.lower() in _PLATFORM_CANONICAL_MAP:
+            plat_map.setdefault(disp.strip().lower(), canon)
+
+    genre_map: Dict[str, str] = {}
+    _resolve_canonical_genre(cursor, "Action")
+    for k, v in _STATIC_GENRE_PHRASES.items():
+        canon_g = _resolve_canonical_genre(cursor, v)
+        if canon_g.lower() in _GENRE_CANONICAL_MAP or k == "survival horror":
+            genre_map[k] = "Survival Horror" if k == "survival horror" else canon_g
+    for gl, gcanon in _GENRE_CANONICAL_MAP.items():
+        genre_map.setdefault(gl, gcanon)
+
+    plat_phrases = sorted(plat_map.keys(), key=len, reverse=True)
+    genre_phrases = sorted(genre_map.keys(), key=len, reverse=True)
+    res = (plat_map, plat_phrases, genre_map, genre_phrases)
+    _META_CACHE["_smart_search_dicts"] = res
+    return res
+
+
+def _extract_first_phrase(text: str, phrases: List[str], mapping: Dict[str, str]) -> tuple:
+    low = text.lower()
+    for ph in phrases:
+        m = re.search(rf"(?<![a-z0-9]){re.escape(ph)}(?![a-z0-9])", low)
+        if m:
+            matched_val = mapping[ph]
+            remainder = (text[:m.start()] + " " + text[m.end():]).strip()
+            remainder = " ".join(remainder.split())
+            return matched_val, remainder
+    return None, text
+
+
+def _parse_smart_search(
+    cursor,
+    raw_search: Optional[str],
+    active_platform: Optional[str],
+    active_genre: Optional[str],
+) -> tuple:
+    """
+    Detects console & genre tokens inside free-text search queries
+    (e.g. 'switch 2 rpg', 'ps5 racing', 'snes jrpg final fantasy').
+    """
+    q = (raw_search or "").strip()
+    if not q:
+        return active_platform, active_genre, raw_search, None
+
+    plat_map, plat_phrases, genre_map, genre_phrases = _get_smart_search_dicts(cursor)
+    can_parse_plat = not active_platform or active_platform.strip().upper() == "ALL"
+    can_parse_genre = not active_genre or active_genre.strip().upper() == "ALL"
+
+    eff_platform = active_platform
+    eff_genre = active_genre
+    parsed_platform = None
+    parsed_genre = None
+    rem = q
+
+    if can_parse_plat:
+        found_p, rem = _extract_first_phrase(rem, plat_phrases, plat_map)
+        if found_p:
+            eff_platform = found_p
+            parsed_platform = found_p
+
+    if can_parse_genre and rem:
+        found_g, rem_g = _extract_first_phrase(rem, genre_phrases, genre_map)
+        if found_g:
+            rem_g_clean = re.sub(r"\b(?:games?|roms?)\b", " ", rem_g, flags=re.I).strip()
+            # Keep literal game titles like "Action 52" (genre word + bare digits only) intact when no platform was specified
+            if parsed_platform or not rem_g_clean or re.search(r"[a-zA-Z]{2,}", rem_g_clean):
+                eff_genre = found_g
+                parsed_genre = found_g
+                rem = rem_g
+
+    if not parsed_platform and not parsed_genre:
+        return active_platform, active_genre, raw_search, None
+
+    rem_clean = re.sub(r"\b(?:games?|roms?)\b", " ", rem, flags=re.I)
+    rem_clean = " ".join(rem_clean.split()).strip()
+    parsed_info = {
+        "platform": parsed_platform,
+        "platform_label": TGDB_PLATFORM_DISPLAY_NAMES.get(parsed_platform, parsed_platform) if parsed_platform else None,
+        "genre": parsed_genre,
+        "remaining_search": rem_clean or None,
+    }
+    return eff_platform, eff_genre, rem_clean, parsed_info
 
 
 @router.get("/meta/families")
@@ -526,82 +760,99 @@ def list_games(
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    where_sql, filter_params = _append_game_filters(
+    eff_platform, eff_genre, eff_search, parsed_filters = _parse_smart_search(
         cursor=cursor,
-        platform=platform,
-        family=family,
-        genre=genre,
-        developer=developer,
-        publisher=publisher,
-        esrb=esrb,
-        players=players,
-        coop=coop,
-        decade=decade,
-        year=year,
-        search=search,
-        featured_only=featured_only,
-        favorites_only=favorites_only,
+        raw_search=search,
+        active_platform=platform,
+        active_genre=genre,
     )
 
-    query = f"""
-    SELECT g.*,
-           CASE WHEN f.game_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
-           ur.rating as user_rating
-    FROM games g
-    LEFT JOIN favorites f ON g.id = f.game_id
-    LEFT JOIN user_ratings ur ON g.id = ur.game_id
-    WHERE 1=1{where_sql}
-    """
-    params = list(filter_params)
+    def _run_list_query(q_plat: Optional[str], q_gen: Optional[str], q_search: Optional[str]):
+        where_sql, filter_params = _append_game_filters(
+            cursor=cursor,
+            platform=q_plat,
+            family=family,
+            genre=q_gen,
+            developer=developer,
+            publisher=publisher,
+            esrb=esrb,
+            players=players,
+            coop=coop,
+            decade=decade,
+            year=year,
+            search=q_search,
+            featured_only=featured_only,
+            favorites_only=favorites_only,
+        )
 
-    order_prefix = ""
-    if search and isinstance(search, str) and search.strip():
-        sq = search.strip()
-        order_prefix = "CASE WHEN LOWER(g.title) = LOWER(?) THEN 0 WHEN LOWER(g.title) LIKE LOWER(?) THEN 1 ELSE 2 END ASC, "
-        params.extend([sq, f"{sq}%"])
-
-    if sort == "rating_desc":
-        order_clause = "g.rating DESC, g.rating_count DESC, g.title ASC"
-    elif sort == "popularity_desc":
-        order_clause = "g.rating_count DESC, g.rating DESC, g.title ASC"
-    elif sort == "title_asc":
-        order_clause = "g.title ASC"
-    elif sort == "title_desc":
-        order_clause = "g.title DESC"
-    elif sort == "developer_asc":
-        order_clause = "CASE WHEN g.developer IS NULL OR g.developer = '' THEN 1 ELSE 0 END ASC, g.developer ASC, g.title ASC"
-    elif sort == "size_desc":
-        order_clause = "g.file_size_mb DESC, g.title ASC"
-    elif sort == "size_asc":
-        order_clause = "g.file_size_mb ASC, g.title ASC"
-    elif sort == "year_desc":
-        order_clause = "CASE WHEN g.release_year IS NULL OR g.release_year = 0 THEN 1 ELSE 0 END ASC, g.release_year DESC, g.title ASC"
-    elif sort == "year_asc":
-        order_clause = "CASE WHEN g.release_year IS NULL OR g.release_year = 0 THEN 1 ELSE 0 END ASC, g.release_year ASC, g.title ASC"
-    else:
-        order_clause = "g.id ASC"
-
-    safe_page = max(1, int(page or 1))
-    safe_size = max(1, min(120, int(page_size or 24)))
-    offset = (safe_page - 1) * safe_size
-    query += f" ORDER BY {order_prefix}{order_clause} LIMIT ? OFFSET ?"
-    params.extend([safe_size, offset])
-
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
-    games = [row_to_game_dict(r) for r in rows]
-
-    if isinstance(favorites_only, bool) and favorites_only:
-        count_query = f"""
-        SELECT COUNT(*)
+        sql = f"""
+        SELECT g.*,
+               CASE WHEN f.game_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
+               ur.rating as user_rating
         FROM games g
-        INNER JOIN favorites f ON g.id = f.game_id
+        LEFT JOIN favorites f ON g.id = f.game_id
+        LEFT JOIN user_ratings ur ON g.id = ur.game_id
         WHERE 1=1{where_sql}
         """
-    else:
-        count_query = f"SELECT COUNT(*) FROM games g WHERE 1=1{where_sql}"
-    cursor.execute(count_query, filter_params)
-    total_count = cursor.fetchone()[0]
+        q_params = list(filter_params)
+
+        order_prefix = ""
+        if q_search and isinstance(q_search, str) and q_search.strip():
+            sq = q_search.strip()
+            order_prefix = "CASE WHEN LOWER(g.title) = LOWER(?) THEN 0 WHEN LOWER(g.title) LIKE LOWER(?) THEN 1 ELSE 2 END ASC, "
+            q_params.extend([sq, f"{sq}%"])
+
+        if sort == "rating_desc":
+            order_clause = "g.rating DESC, g.rating_count DESC, g.title ASC"
+        elif sort == "popularity_desc":
+            order_clause = "g.rating_count DESC, g.rating DESC, g.title ASC"
+        elif sort == "title_asc":
+            order_clause = "g.title ASC"
+        elif sort == "title_desc":
+            order_clause = "g.title DESC"
+        elif sort == "developer_asc":
+            order_clause = "CASE WHEN g.developer IS NULL OR g.developer = '' THEN 1 ELSE 0 END ASC, g.developer ASC, g.title ASC"
+        elif sort == "size_desc":
+            order_clause = "g.file_size_mb DESC, g.title ASC"
+        elif sort == "size_asc":
+            order_clause = "g.file_size_mb ASC, g.title ASC"
+        elif sort == "year_desc":
+            order_clause = "CASE WHEN g.release_year IS NULL OR g.release_year = 0 THEN 1 ELSE 0 END ASC, g.release_year DESC, g.title ASC"
+        elif sort == "year_asc":
+            order_clause = "CASE WHEN g.release_year IS NULL OR g.release_year = 0 THEN 1 ELSE 0 END ASC, g.release_year ASC, g.title ASC"
+        else:
+            order_clause = "g.id ASC"
+
+        safe_page = max(1, int(page or 1))
+        safe_size = max(1, min(120, int(page_size or 24)))
+        offset = (safe_page - 1) * safe_size
+        sql += f" ORDER BY {order_prefix}{order_clause} LIMIT ? OFFSET ?"
+        q_params.extend([safe_size, offset])
+
+        cursor.execute(sql, q_params)
+        rows = cursor.fetchall()
+
+        if isinstance(favorites_only, bool) and favorites_only:
+            count_sql = f"""
+            SELECT COUNT(*)
+            FROM games g
+            INNER JOIN favorites f ON g.id = f.game_id
+            WHERE 1=1{where_sql}
+            """
+        else:
+            count_sql = f"SELECT COUNT(*) FROM games g WHERE 1=1{where_sql}"
+        cursor.execute(count_sql, filter_params)
+        tot = cursor.fetchone()[0]
+        return rows, tot, safe_page, safe_size
+
+    rows, total_count, safe_page, safe_size = _run_list_query(eff_platform, eff_genre, eff_search)
+    if parsed_filters and total_count == 0 and search:
+        fb_rows, fb_total, fb_page, fb_size = _run_list_query(platform, genre, search)
+        if fb_total > 0:
+            rows, total_count, safe_page, safe_size = fb_rows, fb_total, fb_page, fb_size
+            parsed_filters = None
+
+    games = [row_to_game_dict(r) for r in rows]
     total_pages = max(1, math.ceil(total_count / safe_size))
 
     conn.close()
@@ -611,6 +862,7 @@ def list_games(
         "page_size": safe_size,
         "total_pages": total_pages,
         "games": games,
+        "parsed_filters": parsed_filters,
     }
 
 @router.get("/meta/favorites-count")
@@ -1108,6 +1360,7 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
 
     rd_active = is_realdebrid_active()
     rd_unlocked = sum(1 for m in mirrors if m.get("is_realdebrid"))
+    bundles = build_release_bundles(mirrors, title, platform) if not source_id else []
     return {
         "game_id": game_id,
         "title": title,
@@ -1116,6 +1369,7 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
         "mirrors": mirrors,
         "total_streams": len(mirrors),
         "streams": mirrors,
+        "bundles": bundles,
         "realdebrid_active": rd_active,
         "realdebrid_unlocked_count": rd_unlocked,
         "supported_hosts_count": len(get_supported_hoster_domains()),

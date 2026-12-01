@@ -2,6 +2,7 @@ import subprocess
 import os
 import glob
 import json
+import shutil
 import threading
 import time
 import urllib.parse
@@ -22,6 +23,7 @@ from ..services.downloader import (
 )
 from ..services.storage_service import get_roms_dir, get_storage_config
 from ..services.mirror_resolver import mirror_resolver
+from ..services.url_validation import validate_url
 
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
 
@@ -408,6 +410,23 @@ async def start_download(payload: Dict[str, Any] = Body(...)):
     game_id = payload.get("game_id")
     download_type = payload.get("type", "direct")
     destination_target = payload.get("destination_target")
+
+    # Validate explicit caller-provided URLs before looking up or queuing
+    try:
+        if payload.get("direct_url"):
+            payload["direct_url"] = validate_url(
+                str(payload["direct_url"]),
+                allow_magnet=True,
+                allow_loopback=False,
+            )
+        if payload.get("magnet_uri"):
+            payload["magnet_uri"] = validate_url(
+                str(payload["magnet_uri"]),
+                allow_magnet=True,
+                allow_loopback=False,
+            )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -582,6 +601,86 @@ async def start_download(payload: Dict[str, Any] = Body(...)):
         raise HTTPException(status_code=400, detail=str(ve))
     return item
 
+
+@router.post("/start-bundle")
+async def start_bundle_download(payload: Dict[str, Any] = Body(...)):
+    """
+    Queues a multi-part / Base + Update + DLC release bundle strictly 1 item at a time
+    in sequential order (Base Part 1..N -> Update -> DLC -> Backport).
+    """
+    game_id = payload.get("game_id")
+    items = payload.get("items") or []
+    destination_target = payload.get("destination_target")
+
+    if not game_id or not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="game_id and non-empty items list are required")
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM games WHERE id = ?", (game_id,))
+    game = cursor.fetchone()
+    conn.close()
+
+    if not game:
+        raise HTTPException(status_code=404, detail="Game not found")
+
+    queued_items: List[Dict[str, Any]] = []
+    seen_urls = set()
+    for idx, entry in enumerate(items[:24], start=1):
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("direct_url") or entry.get("url") or "").strip()
+        if not url or url in seen_urls:
+            continue
+        try:
+            url = validate_url(url, allow_magnet=True, allow_loopback=False)
+        except ValueError:
+            continue
+        seen_urls.add(url)
+
+        role = str(entry.get("release_role") or "base").strip().lower()
+        part_num = entry.get("part_number")
+        role_tag = (
+            "Update" if role == "update"
+            else ("DLC" if role == "dlc"
+            else ("Backport" if role == "backport" else "Base"))
+        )
+        suffix = f" [{role_tag} Part {part_num}]" if part_num else (f" [{role_tag}]" if len(items) > 1 else "")
+        item_title = f"{game['title']}{suffix}"
+
+        filename = str(entry.get("filename") or "").strip()
+        if not filename:
+            raw_name = os.path.basename(urllib.parse.urlparse(url).path)
+            filename = urllib.parse.unquote(raw_name) if raw_name else f"{game['title']}_{role_tag}_{idx}.zip"
+
+        is_tor = url.startswith("magnet:") or url.lower().endswith(".torrent")
+        try:
+            q_item = queue_download(
+                game_id=game["id"],
+                game_title=item_title,
+                platform=game["platform"],
+                url=url,
+                filename=filename,
+                download_type="torrent" if is_tor else "direct",
+                destination_target=destination_target,
+            )
+            queued_items.append(q_item)
+        except ValueError as ve:
+            if not queued_items:
+                raise HTTPException(status_code=400, detail=str(ve))
+
+    if not queued_items:
+        raise HTTPException(status_code=400, detail="No valid downloadable links were found in this bundle.")
+
+    return {
+        "status": "queued",
+        "queued_count": len(queued_items),
+        "downloads": queued_items,
+        "download": queued_items[0],
+        "destination_label": queued_items[0].get("destination_label"),
+        "queue_position": queued_items[0].get("queue_position"),
+    }
+
 @router.post("/delete")
 def delete_installed_rom(payload: Dict[str, Any] = Body(...)):
     path = payload.get("path")
@@ -725,20 +824,16 @@ def extract_rom_archive(payload: Dict[str, Any] = Body(...)):
     extracted_files = []
     
     try:
+        from ..services.downloader import _safe_extract_zip, _safe_extract_7z
+
         if ext == ".zip":
-            import zipfile
-            with zipfile.ZipFile(path, 'r') as zf:
-                zf.extractall(parent)
-                extracted_files = zf.namelist()
+            extracted_files = _safe_extract_zip(Path(path), parent)
         elif ext in [".7z", ".rar", ".tar", ".gz"]:
-            cmd = "7z" if os.path.exists("/opt/homebrew/bin/7z") else "7za"
-            res = subprocess.run([cmd, "x", "-y", f"-o{parent}", path], capture_output=True, text=True)
-            if res.returncode != 0:
-                raise HTTPException(status_code=500, detail=f"Extraction failed: {res.stderr}")
-            extracted_files = [f.name for f in parent.iterdir() if f.is_file() and not f.name.endswith(ext)]
+            cmd = "/opt/homebrew/bin/7z" if os.path.exists("/opt/homebrew/bin/7z") else (shutil.which("7z") or "7za")
+            extracted_files = _safe_extract_7z(Path(path), parent, cmd)
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported archive format: {ext}")
-            
+
         return {
             "status": "extracted",
             "archive": path,
@@ -746,5 +841,9 @@ def extract_rom_archive(payload: Dict[str, Any] = Body(...)):
             "files": extracted_files[:10],
             "directory": str(parent)
         }
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error extracting archive: {str(e)}")

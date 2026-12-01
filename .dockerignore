@@ -5,9 +5,12 @@ frontend/node_modules
 frontend/dist
 backend/.venv
 backend/**/__pycache__
-backend/data/vault.db
-backend/data/vault.db-*
+backend/data/vault.db*
 backend/data/models/*.gguf
+.env
+.env.*
+*.pem
+*.key
 *.zip
 *.dmg
 *.app

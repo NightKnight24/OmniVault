@@ -333,29 +333,44 @@ def save_storage_config(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     return get_storage_config()
 
+def _sanitize_dialog_dir(default_path: Optional[str], fallback: str) -> str:
+    raw = str(default_path or "").strip()
+    if raw and not any(ch in raw for ch in ("\x00", "\r", "\n")):
+        try:
+            p = Path(raw).expanduser().resolve()
+            if p.exists() and p.is_dir():
+                return str(p)
+        except OSError:
+            pass
+    return fallback
+
+
 def browse_directory_native(default_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Invokes native OS folder chooser dialog (PowerShell on Windows, AppleScript on macOS).
-    Returns the selected folder path or canceled status.
+    Passes initial_dir via environment / argv to eliminate script injection.
     """
     if sys.platform == "win32":
-        initial_dir = default_path or r"C:\OmniVault"
-        if not os.path.exists(initial_dir):
-            initial_dir = r"C:\\"
-        ps_cmd = f"""
+        fallback_win = r"C:\\"
+        initial_dir = _sanitize_dialog_dir(default_path, fallback_win)
+        ps_cmd = """
 Add-Type -AssemblyName System.Windows.Forms
 $f = New-Object System.Windows.Forms.FolderBrowserDialog
 $f.Description = 'Select OmniVault Folder'
-$f.SelectedPath = '{initial_dir}'
+if ($env:OMNIVAULT_INIT_DIR -and (Test-Path -LiteralPath $env:OMNIVAULT_INIT_DIR)) {
+    $f.SelectedPath = $env:OMNIVAULT_INIT_DIR
+}
 $f.ShowNewFolderButton = $true
-if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
+if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     [Console]::WriteLine($f.SelectedPath)
-}} else {{
+} else {
     [Console]::WriteLine('CANCELED')
-}}
+}
 """
         try:
-            res = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=60)
+            ps_env = dict(os.environ)
+            ps_env["OMNIVAULT_INIT_DIR"] = initial_dir
+            res = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=60, env=ps_env)
             output = res.stdout.strip()
             if not output or "CANCELED" in output:
                 return {"canceled": True, "path": None}
@@ -366,30 +381,32 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
         except Exception as e:
             return {"canceled": True, "path": None, "error": str(e)}
 
-    initial_dir = default_path or "/Volumes/ROMS"
-    if not Path(initial_dir).exists():
-        initial_dir = str(Path.home())
+    fallback_posix = str(Path("/Volumes/ROMS")) if Path("/Volumes/ROMS").exists() else str(Path.home())
+    initial_dir = _sanitize_dialog_dir(default_path, fallback_posix)
 
-    script = f'''
-    try
-        tell application "Finder" to activate
-        set chosen to choose folder with prompt "Select OmniVault Folder" default location (POSIX file "{initial_dir}")
-        return POSIX path of chosen
-    on error errMsg number errNum
-        if errNum is -128 then
-            return "CANCELED"
-        else
-            try
-                set chosen to choose folder with prompt "Select OmniVault Folder"
-                return POSIX path of chosen
-            on error
+    script = '''
+    on run argv
+        set initDir to item 1 of argv
+        try
+            tell application "Finder" to activate
+            set chosen to choose folder with prompt "Select OmniVault Folder" default location (POSIX file initDir)
+            return POSIX path of chosen
+        on error errMsg number errNum
+            if errNum is -128 then
                 return "CANCELED"
-            end try
-        end if
-    end try
+            else
+                try
+                    set chosen to choose folder with prompt "Select OmniVault Folder"
+                    return POSIX path of chosen
+                on error
+                    return "CANCELED"
+                end try
+            end if
+        end try
+    end run
     '''
     try:
-        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=60)
+        res = subprocess.run(["osascript", "-e", script, initial_dir], capture_output=True, text=True, timeout=60)
         output = res.stdout.strip()
         if not output or output == "CANCELED":
             return {"canceled": True, "path": None}

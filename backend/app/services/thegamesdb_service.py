@@ -493,7 +493,7 @@ async def test_thegamesdb_key(api_key: Optional[str] = None) -> Dict[str, Any]:
 
     url = f"{TGDB_API_BASE}/Platforms?apikey={urllib.parse.quote(token)}"
     try:
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, headers={"User-Agent": "OmniVault/2.0"})
             if resp.status_code != 200:
                 detail = resp.text[:180]
@@ -697,7 +697,7 @@ async def _fetch_lookup_uncached(title: str, platform: Optional[str] = None) -> 
 
     url = f"{TGDB_API_BASE}/Games/ByGameName?{urllib.parse.urlencode(params)}"
     try:
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, headers={"User-Agent": "OmniVault/2.0"})
             if resp.status_code != 200:
                 return None
@@ -829,7 +829,7 @@ async def sync_platform_from_thegamesdb(
     has_more = False
     next_page: Optional[int] = None
 
-    async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         for page_num in range(start_page, start_page + max_pages):
             params = {
                 "apikey": creds["api_key"],
@@ -1112,7 +1112,7 @@ async def sync_from_thegamesdb_static_dump(scope: str = "all") -> Dict[str, Any]
 
     # 1. Fetch static dump before touching SQLite
     try:
-        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True, verify=False) as client:
+        async with httpx.AsyncClient(timeout=180.0, follow_redirects=True) as client:
             resp = await client.get(TGDB_STATIC_DUMP_URL, headers={"User-Agent": "OmniVault/2.1"})
             if resp.status_code != 200:
                 return {"status": "error", "message": f"Static CDN returned HTTP {resp.status_code}"}

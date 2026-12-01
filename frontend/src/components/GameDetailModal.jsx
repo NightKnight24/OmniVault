@@ -24,6 +24,7 @@ export default function GameDetailModal({
   game,
   onClose,
   onStartDownload,
+  onStartBundleDownload,
   onToggleFavorite,
   onGameUpdated,
   downloadState,
@@ -65,6 +66,7 @@ export default function GameDetailModal({
   const [liveMirror, setLiveMirror] = useState(null);
   const [mirrorError, setMirrorError] = useState(null);
   const [romMirrors, setRomMirrors] = useState([]);
+  const [mirrorBundles, setMirrorBundles] = useState([]);
   const [loadingMirrors, setLoadingMirrors] = useState(false);
   const [realdebridActive, setRealdebridActive] = useState(false);
   const [rdUnlockedCount, setRdUnlockedCount] = useState(0);
@@ -179,6 +181,15 @@ export default function GameDetailModal({
     onClose();
   };
 
+  const handleDownloadBundle = (bundle) => {
+    if (!bundle || !game) return;
+    playClick();
+    if (onStartBundleDownload) {
+      onStartBundleDownload(game, bundle, selectedCloudTarget);
+    }
+    onClose();
+  };
+
   const handleScanMirrors = async () => {
     if (!game) return;
     setCheckingMirror(true);
@@ -240,12 +251,22 @@ export default function GameDetailModal({
   const handleSaveCustomSource = async (e, startImmediate = false) => {
     if (e) e.preventDefault();
     if (!game) return;
+    const trimmedDirect = customDirectUrl.trim();
+    const trimmedMagnet = customMagnetUri.trim();
+    if (trimmedDirect && !/^https?:\/\//i.test(trimmedDirect)) {
+      alert('Direct download URL must start with https:// or http://');
+      return;
+    }
+    if (trimmedMagnet && !/^magnet:\?/i.test(trimmedMagnet)) {
+      alert('Magnet URI must start with magnet:?');
+      return;
+    }
     setSavingCustomSource(true);
     setSourceSavedMsg(null);
     try {
       const res = await setGameSource(game.id, {
-        direct_download_url: customDirectUrl.trim(),
-        magnet_uri: customMagnetUri.trim()
+        direct_download_url: trimmedDirect,
+        magnet_uri: trimmedMagnet
       });
       const updatedGame = {
         ...game,
@@ -255,8 +276,8 @@ export default function GameDetailModal({
       if (onGameUpdated) onGameUpdated(updatedGame);
       setSourceSavedMsg('Custom source link saved to catalog!');
 
-      if (startImmediate && (customDirectUrl.trim() || customMagnetUri.trim())) {
-        const target = customDirectUrl.trim() || customMagnetUri.trim();
+      if (startImmediate && (trimmedDirect || trimmedMagnet)) {
+        const target = trimmedDirect || trimmedMagnet;
         const type = target.startsWith('magnet:') || target.endsWith('.torrent') ? 'magnet' : 'direct';
         if (onStartDownload) {
           onStartDownload(updatedGame, type, target, null, 'Custom Source', selectedCloudTarget);
@@ -281,6 +302,7 @@ export default function GameDetailModal({
       })
       .catch(() => {});
     setRomMirrors([]);
+    setMirrorBundles([]);
     setLoadingMirrors(true);
     getGameMirrors(game.id)
       .then(res => {
@@ -289,6 +311,7 @@ export default function GameDetailModal({
         setRdUnlockedCount(Number(res?.realdebrid_unlocked_count || 0));
         const list = res?.mirrors || res?.streams || [];
         setRomMirrors(list);
+        setMirrorBundles(res?.bundles || []);
         if (list.length > 0) {
           setLiveMirror(list[0]);
         }
@@ -627,14 +650,22 @@ export default function GameDetailModal({
                         src={game.backdrop || coverUrl}
                         alt=""
                         className="absolute inset-0 w-full h-full object-cover opacity-30 blur-md scale-110"
-                        onError={(e) => { e.currentTarget.src = `/api/covers/image?title=${encodeURIComponent(game.title)}&platform=${encodeURIComponent(game.platform)}`; }}
+                        onError={(e) => {
+                          if (e.currentTarget.dataset.fallbackApplied) return;
+                          e.currentTarget.dataset.fallbackApplied = '1';
+                          e.currentTarget.src = `/api/covers/image?title=${encodeURIComponent(game.title)}&platform=${encodeURIComponent(game.platform)}`;
+                        }}
                       />
                       <div className="absolute inset-0 bg-gradient-to-t from-[#0d1322] via-black/50 to-black/70" />
                       <img
                         src={coverUrl}
                         alt={`${game.title} Box Art`}
                         className="relative z-10 max-h-60 sm:max-h-68 rounded-xl shadow-2xl border border-white/20 object-contain hover:scale-105 transition-transform"
-                        onError={(e) => { e.currentTarget.src = `/api/covers/image?title=${encodeURIComponent(game.title)}&platform=${encodeURIComponent(game.platform)}`; }}
+                        onError={(e) => {
+                          if (e.currentTarget.dataset.fallbackApplied) return;
+                          e.currentTarget.dataset.fallbackApplied = '1';
+                          e.currentTarget.src = `/api/covers/image?title=${encodeURIComponent(game.title)}&platform=${encodeURIComponent(game.platform)}`;
+                        }}
                       />
                     </div>
                   )}
@@ -649,12 +680,24 @@ export default function GameDetailModal({
                         </div>
                       );
                     }
+                    let isAllowedEmbed = false;
                     if (activeVid?.embed_url) {
+                      try {
+                        const parsed = new URL(activeVid.embed_url);
+                        isAllowedEmbed =
+                          parsed.protocol === 'https:' &&
+                          ['www.youtube.com', 'youtube.com', 'www.youtube-nocookie.com', 'player.vimeo.com'].includes(parsed.hostname.toLowerCase());
+                      } catch {
+                        isAllowedEmbed = false;
+                      }
+                    }
+                    if (isAllowedEmbed) {
                       return (
                         <iframe
                           key={activeVid.embed_url}
                           src={activeVid.embed_url}
                           title={activeVid.title || `${game.title} ${activeMediaTab}`}
+                          sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
                           referrerPolicy="strict-origin-when-cross-origin"
                           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                           allowFullScreen
@@ -1096,6 +1139,47 @@ export default function GameDetailModal({
                     <p className="text-[11px] text-slate-400">
                       Multi-source ROM discovery: Ranked by Real-Debrid priority (when enabled), measured CDN speed, and live torrent seeds/peers.
                     </p>
+
+                    {mirrorBundles.length > 0 && (
+                      <div className="space-y-2 pb-1">
+                        <div className="text-[10px] font-mono uppercase tracking-wider text-emerald-300 font-bold flex items-center gap-1.5">
+                          <span>Bundled Releases (Queued 1 at a Time)</span>
+                        </div>
+                        {mirrorBundles.map((bundle) => (
+                          <div
+                            key={bundle.id}
+                            className="p-3 rounded-xl bg-gradient-to-r from-emerald-950/40 via-cyan-950/30 to-slate-950 border border-emerald-500/40 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                  {bundle.item_count} Files • Sequential
+                                </span>
+                                <span className="text-xs font-bold text-white truncate">
+                                  {bundle.label}
+                                </span>
+                                {bundle.total_size_mb > 0 && (
+                                  <span className="text-[10px] font-mono text-emerald-400">
+                                    {formatModalSize(bundle.total_size_mb)}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400 truncate">
+                                {(bundle.items || []).map((it) => it.filename || it.title).join(' → ')}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadBundle(bundle)}
+                              className="px-3.5 py-2 rounded-lg bg-gradient-to-r from-emerald-400 to-cyan-400 hover:from-emerald-300 hover:to-cyan-300 text-black font-black text-xs flex items-center gap-1.5 shadow-glow-cyan shrink-0 cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5 text-black" />
+                              <span>Queue Bundle (1 at a Time)</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
                     <div className="space-y-2 max-h-56 overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-cyan-900">
                       {romMirrors.map((mirror, idx) => (

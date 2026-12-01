@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import re
 import urllib.parse
@@ -6,22 +7,22 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from .base import BaseSearchProvider
-from ...services.mirror_resolver import title_matches_game
+from ...services.mirror_resolver import _platform_conflicts, title_matches_game
 
 DEFAULT_PLATFORM_TAGS: Dict[str, List[str]] = {
     "Xbox360": ["Xbox 360", "XBOX360", "360"],
     "Xbox": ["Xbox"],
     "PS5": ["PS5"],
     "PS3": ["PS3"],
-    "PS4": ["PS4"],
+    "PS4": ["PS4", "PKG"],
     "PS2": ["PS2"],
     "PS1": ["PS1", "PSX"],
     "PSP": ["PSP"],
     "PSVita": ["PSVita", "PS Vita", "Vita"],
     "Windows": ["PC", "Windows"],
     "macOS": ["macOS", "Mac"],
-    "Switch": ["Switch", "NSW"],
-    "Switch2": ["Switch 2", "Switch2"],
+    "Switch": ["Switch", "NSP", "XCI"],
+    "Switch2": ["Switch 2", "Switch2", "Switch"],
     "Wii": ["Wii"],
     "WiiU": ["Wii U", "WiiU"],
     "GameCube": ["GameCube", "GC"],
@@ -91,7 +92,7 @@ class JsonTorrentApiProvider(BaseSearchProvider):
 
     async def test_connection(self) -> Dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=7.0, follow_redirects=True, verify=False) as client:
+            async with httpx.AsyncClient(timeout=7.0, follow_redirects=True) as client:
                 resp = await client.get(self._build_query_url("test"), headers={"User-Agent": "OmniVault/2.0"})
                 if resp.status_code == 200:
                     return {"status": "ok", "message": f"Connected to JSON torrent API ({self.name})"}
@@ -134,20 +135,25 @@ class JsonTorrentApiProvider(BaseSearchProvider):
                     query_candidates.append(f"{base_q} {tag}")
                 query_candidates.append(base_q)
 
-        unique_queries = list(dict.fromkeys(query_candidates))[:3]
+        unique_queries = list(dict.fromkeys(query_candidates))[:4]
         results: List[Dict[str, Any]] = []
         seen_hashes = set()
         headers = {"User-Agent": "OmniVault/2.0 Torrent Client"}
         tr_encoded = "&".join(f"tr={urllib.parse.quote(tr)}" for tr in self.trackers)
 
         try:
-            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True, verify=False) as client:
-                for search_term in unique_queries:
-                    url = self._build_query_url(search_term)
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code != 200:
+            async with httpx.AsyncClient(timeout=5.5, follow_redirects=True) as client:
+                resps = await asyncio.gather(
+                    *[client.get(self._build_query_url(st), headers=headers) for st in unique_queries],
+                    return_exceptions=True,
+                )
+                for resp in resps:
+                    if isinstance(resp, Exception) or resp.status_code != 200:
                         continue
-                    data = resp.json()
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        continue
                     if not isinstance(data, list) or not data:
                         continue
 
@@ -157,11 +163,15 @@ class JsonTorrentApiProvider(BaseSearchProvider):
                         name = item.get("name") or item.get("title")
                         if not name or name == "No results returned":
                             continue
+                        if _platform_conflicts(name, platform, query_title=query):
+                            continue
                         matched, m_score = title_matches_game(query, name, platform=platform, strict=True)
                         if not matched:
                             continue
-                        info_hash = item.get("info_hash") or item.get("infohash")
-                        if not info_hash or info_hash in seen_hashes:
+                        info_hash = str(item.get("info_hash") or item.get("infohash") or "").strip()
+                        if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[A-Za-z2-7]{32}", info_hash):
+                            continue
+                        if info_hash in seen_hashes:
                             continue
                         seen_hashes.add(info_hash)
 
@@ -194,11 +204,12 @@ class JsonTorrentApiProvider(BaseSearchProvider):
                             "year": None,
                         })
 
-                        if len(results) >= min(limit, 3):
+                        if len(results) >= limit:
                             break
-                    if len(results) >= min(limit, 3):
+                    if len(results) >= limit:
                         break
         except Exception as exc:
             print(f"[JsonTorrentApiProvider '{self.name}' error]: {exc}")
 
+        results.sort(key=lambda x: (-(x.get("seeders") or 0), -(x.get("match_score") or 0)))
         return results[:limit]

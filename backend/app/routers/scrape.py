@@ -120,6 +120,24 @@ async def search_online_sources(payload: Dict[str, Any] = Body(...)):
 
 @router.post("/import")
 def import_game_to_vault(game: Dict[str, Any] = Body(...)):
+    from ..services.url_validation import validate_url
+
+    def _opt_url(val: Any, allow_magnet: bool = False) -> str:
+        s = str(val or "").strip()
+        if not s:
+            return ""
+        return validate_url(s, allow_magnet=allow_magnet, allow_loopback=False)
+
+    try:
+        direct_download_url = _opt_url(game.get("direct_download_url"), allow_magnet=False)
+        magnet_uri = _opt_url(game.get("magnet_uri"), allow_magnet=True)
+        box_art_2d = _opt_url(game.get("box_art_2d"), allow_magnet=False)
+        box_art_3d = _opt_url(game.get("box_art_3d"), allow_magnet=False)
+        backdrop = _opt_url(game.get("backdrop"), allow_magnet=False)
+        trailer_url = _opt_url(game.get("trailer_url"), allow_magnet=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     conn = get_db_connection()
     cursor = conn.cursor()
     
@@ -146,13 +164,13 @@ def import_game_to_vault(game: Dict[str, Any] = Body(...)):
         game.get("rating", 0.0) or 0.0,
         game.get("rating_count", 0) or 0,
         game.get("description", ""),
-        game.get("box_art_2d", ""),
-        game.get("box_art_3d", ""),
-        game.get("backdrop", ""),
-        game.get("trailer_url", ""),
+        box_art_2d,
+        box_art_3d,
+        backdrop,
+        trailer_url,
         screenshots_json,
-        game.get("direct_download_url", ""),
-        game.get("magnet_uri", ""),
+        direct_download_url,
+        magnet_uri,
         game.get("file_size_mb", 0.0),
         game.get("rom_format", ""),
         0

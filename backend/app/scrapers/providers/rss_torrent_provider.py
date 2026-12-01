@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import re
 import urllib.parse
@@ -7,7 +8,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from .base import BaseSearchProvider
-from ...services.mirror_resolver import title_matches_game
+from ...services.mirror_resolver import _platform_conflicts, title_matches_game
 
 DEFAULT_PUBLIC_TRACKERS = [
     "udp://open.stealth.si:80/announce",
@@ -67,7 +68,7 @@ class RssTorrentFeedProvider(BaseSearchProvider):
 
     async def test_connection(self) -> Dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, verify=False) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
                 resp = await client.get(self._build_feed_url("test"), headers={"User-Agent": "OmniVault/2.0"})
                 if resp.status_code == 200:
                     return {"status": "ok", "message": f"Connected to RSS torrent feed ({self.name})"}
@@ -80,12 +81,24 @@ class RssTorrentFeedProvider(BaseSearchProvider):
         if not clean_q:
             return []
 
-        queries = [clean_q]
+        queries: List[str] = []
+        p_up = (platform or "").strip().upper()
+        if p_up and p_up not in ("ALL", "RETRO"):
+            tag = "Switch" if p_up == "SWITCH2" else platform.strip()
+            queries.append(f"{clean_q} {tag}")
+        queries.append(clean_q)
         if " - " in query or ":" in query:
             base_raw = query.split(" - ")[0].split(":")[0]
             base_q = _normalize_rss_query(base_raw)
-            if base_q and base_q != clean_q:
+            q_digits = re.findall(r"\b\d+\b", clean_q)
+            if (
+                base_q
+                and base_q != clean_q
+                and len(base_q.split()) >= 2
+                and all(d in re.findall(r"\b\d+\b", base_q) for d in q_digits)
+            ):
                 queries.append(base_q)
+        queries = list(dict.fromkeys(queries))[:3]
 
         results: List[Dict[str, Any]] = []
         seen_titles = set()
@@ -93,13 +106,18 @@ class RssTorrentFeedProvider(BaseSearchProvider):
         tr_encoded = "&".join(f"tr={urllib.parse.quote(tr)}" for tr in self.trackers)
 
         try:
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, verify=False) as client:
-                for q_term in queries:
-                    url = self._build_feed_url(q_term)
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code != 200:
+            async with httpx.AsyncClient(timeout=7.0, follow_redirects=True) as client:
+                resps = await asyncio.gather(
+                    *[client.get(self._build_feed_url(q_term), headers=headers) for q_term in queries],
+                    return_exceptions=True,
+                )
+                for resp in resps:
+                    if isinstance(resp, Exception) or resp.status_code != 200:
                         continue
-                    root = ET.fromstring(resp.text)
+                    try:
+                        root = ET.fromstring(resp.text)
+                    except Exception:
+                        continue
                     items = root.findall(".//item")
                     for it in items:
                         title_el = it.find("title")
@@ -108,6 +126,8 @@ class RssTorrentFeedProvider(BaseSearchProvider):
 
                         title = (title_el.text or "Unknown Release").strip()
                         if title in seen_titles:
+                            continue
+                        if _platform_conflicts(title, platform, query_title=query):
                             continue
                         matched, m_score = title_matches_game(query, title, platform=platform, strict=True)
                         if not matched:
@@ -160,7 +180,11 @@ class RssTorrentFeedProvider(BaseSearchProvider):
 
                         magnet_uri = None
                         torrent_url = None
-                        if info_hash:
+                        valid_hash = (
+                            info_hash
+                            and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[A-Za-z2-7]{32}", info_hash)
+                        )
+                        if valid_hash:
                             magnet_uri = f"magnet:?xt=urn:btih:{info_hash}&dn={urllib.parse.quote(title)}"
                             if tr_encoded:
                                 magnet_uri = f"{magnet_uri}&{tr_encoded}"

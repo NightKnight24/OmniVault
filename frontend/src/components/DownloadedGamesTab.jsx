@@ -267,7 +267,11 @@ export default function DownloadedGamesTab({ onSelectGame, onNavigateStore, onOp
                       src={item.box_art_2d || `/api/covers/image?title=${encodeURIComponent(item.title)}&platform=${encodeURIComponent(item.platform)}`}
                       alt={item.title}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                      onError={(e) => { e.currentTarget.src = `/api/covers/image?title=${encodeURIComponent(item.title)}&platform=${encodeURIComponent(item.platform)}`; }}
+                      onError={(e) => {
+                        if (e.currentTarget.dataset.fallbackApplied) return;
+                        e.currentTarget.dataset.fallbackApplied = '1';
+                        e.currentTarget.src = `/api/covers/image?title=${encodeURIComponent(item.title)}&platform=${encodeURIComponent(item.platform)}`;
+                      }}
                     />
                   </div>
 
