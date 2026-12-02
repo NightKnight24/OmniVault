@@ -25,6 +25,122 @@ from ..database import get_db_connection
 
 CLOUD_SETTINGS_KEY = "cloud_storage_config"
 
+
+class CloudUploadFatalError(RuntimeError):
+    """Non-retriable cloud destination error (e.g. quota exceeded) that should stop failover."""
+
+
+class CloudStorageQuotaError(CloudUploadFatalError):
+    """Raised when the destination cloud drive reports insufficient storage quota."""
+
+
+_QUOTA_ERROR_MARKERS = (
+    "storagequotaexceeded",
+    "quotaexceeded",
+    "insufficientstorage",
+    "storage quota",
+    "exceeded your drive storage",
+    "quota has been exceeded",
+)
+
+
+def _is_quota_error_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in _QUOTA_ERROR_MARKERS)
+
+
+_KNOWN_CLOUD_FILE_EXTS = {
+    ".nsp", ".xci", ".nsz", ".xcz", ".zip", ".7z", ".rar", ".iso", ".chd", ".rvz",
+    ".pkg", ".cia", ".3ds", ".vpk", ".nds", ".dsi", ".gba", ".gbc", ".gb",
+    ".sfc", ".smc", ".nes", ".z64", ".n64", ".v64", ".cso", ".pbp", ".wux", ".wud",
+    ".rpx", ".xbe", ".xex", ".dmg", ".exe", ".msi", ".toast", ".bin", ".cue",
+    ".img", ".gcm", ".md", ".gen", ".sms", ".gg", ".pce", ".a26", ".a78", ".rom",
+}
+
+
+def _sanitize_cloud_filename(name: str) -> str:
+    clean = os.path.basename((name or "").strip())
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", clean).strip(" .")
+    return clean
+
+
+def _has_unbalanced_brackets(name: str) -> bool:
+    return name.count("[") > name.count("]") or name.count("(") > name.count(")")
+
+
+def resolve_safe_cloud_filename(
+    fallback_filename: str,
+    content_disposition: str = "",
+    source_url: str = "",
+    platform: str = "",
+) -> str:
+    """
+    Resolves a safe destination filename without letting truncated 50-char upstream
+    Content-Disposition headers strip .nsp/.zip extensions.
+    """
+    fb_name = _sanitize_cloud_filename(fallback_filename or "")
+    fb_ext = Path(fb_name).suffix.lower() if fb_name else ""
+
+    url_name = ""
+    if source_url:
+        try:
+            url_name = _sanitize_cloud_filename(urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(source_url).path)))
+        except Exception:
+            url_name = ""
+    url_ext = Path(url_name).suffix.lower() if url_name else ""
+
+    cd = content_disposition or ""
+    cd_raw = ""
+    if cd:
+        m_star = re.search(r"filename\*\s*=\s*(?:UTF-8'')?\"?([^\";\r\n]+)\"?", cd, re.I)
+        if m_star:
+            cd_raw = m_star.group(1)
+        else:
+            m_quoted = re.search(r'filename\s*=\s*"([^"\r\n]+)"', cd, re.I)
+            m_plain = re.search(r"filename\s*=\s*([^;\r\n]+)", cd, re.I)
+            if m_quoted:
+                cd_raw = m_quoted.group(1)
+            elif m_plain:
+                cd_raw = m_plain.group(1)
+    try:
+        cd_name = _sanitize_cloud_filename(urllib.parse.unquote(cd_raw))
+    except Exception:
+        cd_name = _sanitize_cloud_filename(cd_raw)
+
+    if cd_name:
+        cd_ext = Path(cd_name).suffix.lower()
+        truncated = (
+            (cd_ext not in _KNOWN_CLOUD_FILE_EXTS)
+            or (_has_unbalanced_brackets(cd_name) and fb_ext in _KNOWN_CLOUD_FILE_EXTS and len(fb_name) > len(cd_name))
+        )
+        if not truncated:
+            return cd_name
+
+        # Prefer complete non-generic fallback or URL filename when Content-Disposition was cut off
+        if fb_name and fb_name.lower() != "rom_archive.zip" and fb_ext in _KNOWN_CLOUD_FILE_EXTS:
+            return fb_name
+        if url_name and url_ext in _KNOWN_CLOUD_FILE_EXTS:
+            return url_name
+
+        # Preserve truncated prefix after stripping partial broken extension and attach known extension
+        plat_up = (platform or "").strip().upper()
+        default_ext = ".nsp" if plat_up in ("SWITCH", "SWITCH2") else ".zip"
+        has_real_fb_ext = fb_name.lower() != "rom_archive.zip" and fb_ext in _KNOWN_CLOUD_FILE_EXTS
+        chosen_ext = (
+            fb_ext if has_real_fb_ext
+            else (url_ext if url_ext in _KNOWN_CLOUD_FILE_EXTS else default_ext)
+        )
+        base_stem = cd_name[:-len(cd_ext)] if (cd_ext and len(cd_ext) <= 5) else cd_name
+        base_stem = base_stem.rstrip(" ._-[(") or "rom_archive"
+        return f"{base_stem}{chosen_ext}"
+
+    if fb_name:
+        return fb_name
+    if url_name:
+        return url_name
+    plat_up = (platform or "").strip().upper()
+    return "rom_archive.nsp" if plat_up in ("SWITCH", "SWITCH2") else "rom_archive.zip"
+
 CLOUD_PROVIDER_META: Dict[str, Dict[str, Any]] = {
     "icloud": {
         "id": "icloud",
@@ -1781,42 +1897,45 @@ async def _open_cloud_upload_session(
     client: httpx.AsyncClient,
     pid: str,
     pcfg: Dict[str, Any],
-    token: str,
+    token_box: Dict[str, str],
     clean_plat: str,
     filename: str,
     total_bytes: int,
 ) -> Tuple[str, int, str]:
     """Creates a resumable upload session inside OmniVault/ROMs/<Console>/<filename> and returns (session_url, chunk_size, remote_path)."""
     if pid == "gdrive":
-        omni_id = await _ensure_gdrive_folder(client, token, "OmniVault")
-        roms_id = await _ensure_gdrive_folder(client, token, "ROMs", parent_id=omni_id)
-        plat_id = await _ensure_gdrive_folder(client, token, clean_plat, parent_id=roms_id)
+        omni_id = await _ensure_gdrive_folder(client, token_box["token"], "OmniVault")
+        roms_id = await _ensure_gdrive_folder(client, token_box["token"], "ROMs", parent_id=omni_id)
+        plat_id = await _ensure_gdrive_folder(client, token_box["token"], clean_plat, parent_id=roms_id)
+
+        def _make_headers() -> Dict[str, str]:
+            hdrs = {
+                "Authorization": f"Bearer {token_box['token']}",
+                "Content-Type": "application/json; charset=UTF-8",
+            }
+            if total_bytes > 0:
+                hdrs["X-Upload-Content-Length"] = str(total_bytes)
+            return hdrs
 
         init_resp = await client.post(
             "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
             json={"name": filename, "parents": [plat_id]},
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json; charset=UTF-8",
-                "X-Upload-Content-Length": str(total_bytes),
-            },
+            headers=_make_headers(),
         )
         if init_resp.status_code == 401 and pcfg.get("refresh_token"):
-            token = await _refresh_oauth_token(pid, pcfg)
+            token_box["token"] = await _refresh_oauth_token(pid, pcfg)
             init_resp = await client.post(
                 "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
                 json={"name": filename, "parents": [plat_id]},
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json; charset=UTF-8",
-                    "X-Upload-Content-Length": str(total_bytes),
-                },
+                headers=_make_headers(),
             )
+        if init_resp.status_code == 403 and _is_quota_error_text(init_resp.text):
+            raise CloudStorageQuotaError("Google Drive storage quota exceeded — free up space or upgrade storage.")
         if init_resp.status_code not in (200, 201) or not init_resp.headers.get("Location"):
             raise RuntimeError(f"Google Drive upload session init failed: HTTP {init_resp.status_code}")
         return (
             init_resp.headers["Location"],
-            8 * 1024 * 1024,
+            16 * 1024 * 1024,
             f"Google Drive:/OmniVault/ROMs/{clean_plat}/{filename}",
         )
 
@@ -1827,15 +1946,17 @@ async def _open_cloud_upload_session(
         init_resp = await client.post(
             session_url,
             json={"item": {"@microsoft.graph.conflictBehavior": "replace"}},
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {token_box['token']}", "Content-Type": "application/json"},
         )
         if init_resp.status_code == 401 and pcfg.get("refresh_token"):
-            token = await _refresh_oauth_token(pid, pcfg)
+            token_box["token"] = await _refresh_oauth_token(pid, pcfg)
             init_resp = await client.post(
                 session_url,
                 json={"item": {"@microsoft.graph.conflictBehavior": "replace"}},
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                headers={"Authorization": f"Bearer {token_box['token']}", "Content-Type": "application/json"},
             )
+        if init_resp.status_code == 403 and _is_quota_error_text(init_resp.text):
+            raise CloudStorageQuotaError("OneDrive storage quota exceeded — free up space or upgrade storage.")
         if init_resp.status_code not in (200, 201):
             raise RuntimeError(f"OneDrive upload session init failed: HTTP {init_resp.status_code}")
         upload_url = init_resp.json().get("uploadUrl")
@@ -1850,6 +1971,152 @@ async def _open_cloud_upload_session(
     raise ValueError(f"Direct cloud streaming not supported for '{pid}'")
 
 
+async def _put_cloud_chunk_with_retry(
+    upload_client: httpx.AsyncClient,
+    pid: str,
+    pcfg: Dict[str, Any],
+    token_box: Dict[str, str],
+    session_uri: str,
+    buf_bytes: bytes,
+    sent: int,
+    total_bytes: int,
+    is_final: bool,
+    max_retries: int = 5,
+) -> int:
+    """Uploads one chunk to a resumable Google Drive / OneDrive session with backoff, token refresh, and 308 offset recovery."""
+    if not buf_bytes:
+        return sent
+
+    allowed_codes = (200, 201, 308) if pid == "gdrive" else (200, 201, 202)
+    target_end = sent + len(buf_bytes)
+    cur_sent = sent
+    remaining = buf_bytes
+    last_err: Optional[Exception] = None
+
+    for attempt in range(max_retries + 1):
+        end = cur_sent + len(remaining) - 1
+        total_hdr = str(total_bytes) if total_bytes > 0 else ("*" if not is_final else str(target_end))
+        headers = {
+            "Content-Length": str(len(remaining)),
+            "Content-Range": f"bytes {cur_sent}-{end}/{total_hdr}",
+        }
+        if token_box.get("token"):
+            headers["Authorization"] = f"Bearer {token_box['token']}"
+
+        try:
+            put_resp = await upload_client.put(session_uri, content=remaining, headers=headers)
+            if put_resp.status_code in allowed_codes:
+                return target_end
+
+            resp_txt = put_resp.text[:300] if getattr(put_resp, "text", None) else ""
+            if put_resp.status_code == 403 and _is_quota_error_text(resp_txt):
+                raise CloudStorageQuotaError(f"{CLOUD_PROVIDER_META.get(pid, {}).get('name', pid)} storage quota exceeded.")
+            if put_resp.status_code == 401 and pcfg.get("refresh_token") and attempt < max_retries:
+                token_box["token"] = await _refresh_oauth_token(pid, pcfg)
+                continue
+            if put_resp.status_code in (404, 410):
+                raise RuntimeError(f"Resumable upload session expired (HTTP {put_resp.status_code})")
+
+            if put_resp.status_code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                retry_after = put_resp.headers.get("Retry-After")
+                try:
+                    delay = min(32.0, float(retry_after)) if retry_after else min(32.0, float(2 ** attempt))
+                except ValueError:
+                    delay = min(32.0, float(2 ** attempt))
+                last_err = RuntimeError(f"Cloud chunk upload failed: HTTP {put_resp.status_code}")
+                await asyncio.sleep(delay)
+            else:
+                raise RuntimeError(f"Cloud chunk upload failed: HTTP {put_resp.status_code}")
+        except CloudUploadFatalError:
+            raise
+        except (httpx.HTTPError, httpx.TimeoutException, RuntimeError) as exc:
+            last_err = exc
+            if attempt >= max_retries or "session expired" in str(exc).lower():
+                raise
+            await asyncio.sleep(min(32.0, float(2 ** attempt)))
+
+        # Probe committed byte offset on Google Drive so we never re-send acknowledged bytes or skip uncommitted ones
+        if pid == "gdrive":
+            probe_total = str(total_bytes) if total_bytes > 0 else "*"
+            probe_headers = {
+                "Content-Length": "0",
+                "Content-Range": f"bytes */{probe_total}",
+            }
+            if token_box.get("token"):
+                probe_headers["Authorization"] = f"Bearer {token_box['token']}"
+            try:
+                probe_resp = await upload_client.put(session_uri, content=b"", headers=probe_headers)
+                if probe_resp.status_code in (200, 201):
+                    return target_end
+                if probe_resp.status_code in (404, 410):
+                    raise RuntimeError(f"Google Drive resumable upload session expired (HTTP {probe_resp.status_code})")
+                if probe_resp.status_code == 308:
+                    rng = probe_resp.headers.get("Range") or ""
+                    m_rng = re.search(r"bytes=0-(\d+)", rng)
+                    if m_rng:
+                        confirmed = int(m_rng.group(1)) + 1
+                        if confirmed >= target_end:
+                            return target_end
+                        if cur_sent < confirmed < target_end:
+                            advance = confirmed - cur_sent
+                            remaining = remaining[advance:]
+                            cur_sent = confirmed
+            except CloudUploadFatalError:
+                raise
+            except (httpx.HTTPError, httpx.TimeoutException):
+                pass
+
+    raise RuntimeError(str(last_err) if last_err else "Cloud chunk upload failed after retries")
+
+
+async def _iter_source_chunks_resumable(
+    dl_client: httpx.AsyncClient,
+    source_url: str,
+    request_headers: Dict[str, str],
+    initial_response: httpx.Response,
+    total_bytes: int,
+    is_paused_cb: Optional[Callable[[], bool]] = None,
+    chunk_size: int = 131072,
+    max_reconnects: int = 5,
+) -> AsyncIterator[bytes]:
+    """Streams upstream chunks and transparently reconnects via HTTP Range if a large CDN stream drops mid-transfer."""
+    sent = 0
+    resp_ctx = None
+    cur_resp = initial_response
+    reconnects = 0
+
+    try:
+        while True:
+            try:
+                async for piece in cur_resp.aiter_bytes(chunk_size=chunk_size):
+                    if is_paused_cb and is_paused_cb():
+                        return
+                    if not piece:
+                        continue
+                    sent += len(piece)
+                    yield piece
+                return
+            except (httpx.HTTPError, httpx.TimeoutException) as exc:
+                if is_paused_cb and is_paused_cb():
+                    return
+                if sent <= 0 or reconnects >= max_reconnects or (total_bytes > 0 and sent >= total_bytes):
+                    raise exc
+                reconnects += 1
+                await asyncio.sleep(min(8.0, float(2 ** (reconnects - 1))))
+                if resp_ctx is not None:
+                    await resp_ctx.__aexit__(None, None, None)
+                    resp_ctx = None
+                range_headers = dict(request_headers)
+                range_headers["Range"] = f"bytes={sent}-"
+                resp_ctx = dl_client.stream("GET", source_url, headers=range_headers)
+                cur_resp = await resp_ctx.__aenter__()
+                if cur_resp.status_code != 206:
+                    raise RuntimeError(f"Mirror failed Range resume at byte {sent}: HTTP {cur_resp.status_code}")
+    finally:
+        if resp_ctx is not None:
+            await resp_ctx.__aexit__(None, None, None)
+
+
 def _build_rclone_rcat_cmd(
     rclone_bin: str,
     pid: str,
@@ -1860,9 +2127,23 @@ def _build_rclone_rcat_cmd(
 ) -> Tuple[List[str], str]:
     remote_rel = f"OmniVault/ROMs/{clean_plat}/{filename}"
     remote_target = f"{remote_name}:{remote_rel}"
-    cmd = [rclone_bin, "rcat", remote_target, "--stats", "0"]
+    cmd = [
+        rclone_bin,
+        "rcat",
+        remote_target,
+        "--stats",
+        "0",
+        "--retries",
+        "10",
+        "--low-level-retries",
+        "20",
+        "--timeout",
+        "5m",
+        "--contimeout",
+        "30s",
+    ]
     if pid == "gdrive":
-        cmd.extend(["--drive-chunk-size", "16M"])
+        cmd.extend(["--drive-chunk-size", "32M"])
     if total_bytes > 0:
         cmd.extend(["--size", str(total_bytes)])
     return cmd, f"{CLOUD_PROVIDER_META[pid]['name']}:/{remote_rel}"
@@ -1888,6 +2169,9 @@ async def _stream_response_to_rclone_rcat(
     remote_name: str,
     clean_plat: str,
     filename: str,
+    dl_client: httpx.AsyncClient,
+    source_url: str,
+    request_headers: Dict[str, str],
     response: httpx.Response,
     total_bytes: int,
     progress_cb: Optional[Callable[[int, int, float], None]] = None,
@@ -1910,7 +2194,15 @@ async def _stream_response_to_rclone_rcat(
             env=_clean_subprocess_env(),
         )
         assert proc.stdin is not None
-        async for net_chunk in response.aiter_bytes(chunk_size=131072):
+        async for net_chunk in _iter_source_chunks_resumable(
+            dl_client=dl_client,
+            source_url=source_url,
+            request_headers=request_headers,
+            initial_response=response,
+            total_bytes=total_bytes,
+            is_paused_cb=is_paused_cb,
+            chunk_size=131072,
+        ):
             if is_paused_cb and is_paused_cb():
                 await _terminate_async_proc(proc)
                 return {"status": "paused"}
@@ -1927,12 +2219,18 @@ async def _stream_response_to_rclone_rcat(
                 last_t = now
                 bytes_since = 0
 
+        if is_paused_cb and is_paused_cb():
+            await _terminate_async_proc(proc)
+            return {"status": "paused"}
+
         proc.stdin.close()
         if hasattr(proc.stdin, "wait_closed"):
             await proc.stdin.wait_closed()
         _, stderr_b = await proc.communicate()
         if proc.returncode != 0:
             err_msg = (stderr_b or b"").decode("utf-8", errors="ignore").strip()[-240:]
+            if _is_quota_error_text(err_msg):
+                raise CloudStorageQuotaError(f"Google Drive storage quota exceeded: {err_msg}")
             raise RuntimeError(f"rclone rcat failed (exit {proc.returncode}): {err_msg or 'Upload error'}")
         if sent < 1024:
             raise ValueError(f"Streamed file is suspiciously small ({sent} bytes)")
@@ -2004,6 +2302,8 @@ async def _upload_file_via_rclone_rcat(
         _, stderr_b = await proc.communicate()
         if proc.returncode != 0:
             err_msg = (stderr_b or b"").decode("utf-8", errors="ignore").strip()[-240:]
+            if _is_quota_error_text(err_msg):
+                raise CloudStorageQuotaError(f"Google Drive storage quota exceeded: {err_msg}")
             raise RuntimeError(f"rclone upload failed (exit {proc.returncode}): {err_msg or 'Upload error'}")
         return {
             "provider": CLOUD_PROVIDER_META[pid]["name"],
@@ -2034,7 +2334,7 @@ async def stream_url_to_cloud_api(
     cfg = _load_raw_cloud_config()
     pcfg = cfg.get("providers", {}).get(pid) or {}
     clean_plat = sanitize_console_folder_name(platform)
-    filename = os.path.basename(fallback_filename or "rom_archive.zip") or "rom_archive.zip"
+    filename = resolve_safe_cloud_filename(fallback_filename, "", source_url, platform)
 
     rclone_bin = _find_rclone_binary()
     remotes_map = detect_rclone_remotes() if (pid in RCLONE_BACKEND_BY_PROVIDER and rclone_bin) else {"drive": [], "onedrive": []}
@@ -2055,149 +2355,251 @@ async def stream_url_to_cloud_api(
         if not token:
             raise ValueError(f"Not signed in to {CLOUD_PROVIDER_META.get(pid, {}).get('name', pid)}")
 
-    async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-        async with client.stream("GET", source_url, headers=request_headers) as response:
-            if response.status_code not in (200, 206):
-                raise RuntimeError(f"Mirror returned HTTP {response.status_code}")
+    dl_timeout = httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0)
+    up_timeout = httpx.Timeout(connect=30.0, read=180.0, write=180.0, pool=30.0)
+    token_box = {"token": token}
+    spill_file_path: Optional[Path] = None
 
-            c_type = response.headers.get("Content-Type", "").lower()
-            if any(h in c_type for h in ("text/html", "text/xml", "application/xhtml+xml")):
-                raise ValueError(f"Target mirror returned HTML webpage ({c_type}) instead of binary ROM stream")
+    try:
+        async with httpx.AsyncClient(timeout=dl_timeout, follow_redirects=True) as dl_client:
+            async with dl_client.stream("GET", source_url, headers=request_headers) as response:
+                if response.status_code not in (200, 206):
+                    raise RuntimeError(f"Mirror returned HTTP {response.status_code}")
 
-            cd = response.headers.get("Content-Disposition") or ""
-            cd_match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', cd, re.I)
-            if cd_match:
-                parsed_cd = urllib.parse.unquote(cd_match.group(1)).strip()
-                if parsed_cd:
-                    filename = os.path.basename(parsed_cd)
+                c_type = response.headers.get("Content-Type", "").lower()
+                if any(h in c_type for h in ("text/html", "text/xml", "application/xhtml+xml")):
+                    raise ValueError(f"Target mirror returned HTML webpage ({c_type}) instead of binary ROM stream")
 
-            total_bytes = int(response.headers.get("Content-Length") or 0)
+                cd = response.headers.get("Content-Disposition") or ""
+                filename = resolve_safe_cloud_filename(fallback_filename, cd, source_url, platform)
 
-            if use_rclone and rclone_bin:
-                return await _stream_response_to_rclone_rcat(
-                    rclone_bin=rclone_bin,
-                    pid=pid,
-                    remote_name=active_rclone,
-                    clean_plat=clean_plat,
-                    filename=filename,
-                    response=response,
-                    total_bytes=total_bytes,
-                    progress_cb=progress_cb,
-                    is_paused_cb=is_paused_cb,
-                )
+                total_bytes = int(response.headers.get("Content-Length") or 0)
+                if total_bytes <= 0:
+                    c_range = response.headers.get("Content-Range") or ""
+                    m_rng = re.search(r"/(\d+)$", c_range)
+                    if m_rng:
+                        total_bytes = int(m_rng.group(1))
 
-            # WebDAV PUT streams directly through an async generator (~128 KB RAM buffer, 0 local disk)
-            if pid == "webdav":
-                folder_url = await _ensure_webdav_folders(client, webdav_base, webdav_auth, ["OmniVault", "ROMs", clean_plat])
-                target_url = f"{folder_url}/{urllib.parse.quote(filename)}"
-                base_sub = str(pcfg.get("base_path") or "").strip().strip("/")
-                remote_path = f"WebDAV:/{base_sub + '/' if base_sub else ''}OmniVault/ROMs/{clean_plat}/{filename}"
-                sent = 0
-                t_start = time.monotonic()
+                if use_rclone and rclone_bin:
+                    return await _stream_response_to_rclone_rcat(
+                        rclone_bin=rclone_bin,
+                        pid=pid,
+                        remote_name=active_rclone,
+                        clean_plat=clean_plat,
+                        filename=filename,
+                        dl_client=dl_client,
+                        source_url=source_url,
+                        request_headers=request_headers,
+                        response=response,
+                        total_bytes=total_bytes,
+                        progress_cb=progress_cb,
+                        is_paused_cb=is_paused_cb,
+                    )
 
-                async def _webdav_ram_stream() -> AsyncIterator[bytes]:
-                    nonlocal sent
-                    async for net_chunk in response.aiter_bytes(chunk_size=131072):
+                async with httpx.AsyncClient(timeout=up_timeout, follow_redirects=True) as up_client:
+                    # WebDAV PUT streams directly through an async generator (~128 KB RAM buffer, 0 local disk)
+                    if pid == "webdav":
+                        folder_url = await _ensure_webdav_folders(up_client, webdav_base, webdav_auth, ["OmniVault", "ROMs", clean_plat])
+                        target_url = f"{folder_url}/{urllib.parse.quote(filename)}"
+                        base_sub = str(pcfg.get("base_path") or "").strip().strip("/")
+                        remote_path = f"WebDAV:/{base_sub + '/' if base_sub else ''}OmniVault/ROMs/{clean_plat}/{filename}"
+                        sent = 0
+                        t_start = time.monotonic()
+
+                        async def _webdav_ram_stream() -> AsyncIterator[bytes]:
+                            nonlocal sent
+                            async for net_chunk in _iter_source_chunks_resumable(
+                                dl_client, source_url, request_headers, response, total_bytes, is_paused_cb, chunk_size=131072
+                            ):
+                                sent += len(net_chunk)
+                                if progress_cb:
+                                    elapsed = max(time.monotonic() - t_start, 0.01)
+                                    progress_cb(sent, total_bytes or sent, (sent / (1024 * 1024)) / elapsed)
+                                yield net_chunk
+
+                        put_headers: Dict[str, str] = {"Content-Type": "application/octet-stream"}
+                        if total_bytes > 0:
+                            put_headers["Content-Length"] = str(total_bytes)
+
+                        try:
+                            put_resp = await up_client.put(target_url, content=_webdav_ram_stream(), headers=put_headers, auth=webdav_auth)
+                        except asyncio.CancelledError:
+                            return {"status": "paused"}
                         if is_paused_cb and is_paused_cb():
-                            raise asyncio.CancelledError("Download paused")
-                        sent += len(net_chunk)
+                            return {"status": "paused"}
+                        if put_resp.status_code not in (200, 201, 204):
+                            raise RuntimeError(f"WebDAV PUT upload failed: HTTP {put_resp.status_code}")
+
+                        return {
+                            "status": "completed",
+                            "provider": CLOUD_PROVIDER_META["webdav"]["name"],
+                            "remote_path": remote_path,
+                            "filename": filename,
+                            "total_bytes": total_bytes or sent,
+                            "zero_local_disk": True,
+                        }
+
+                    # OneDrive requires exact Content-Length upfront; try HEAD first, then RAM <=128MB or temp spill
+                    if pid == "onedrive" and total_bytes <= 0:
+                        try:
+                            head_resp = await dl_client.head(source_url, headers=request_headers)
+                            if head_resp.status_code < 400 and (head_resp.headers.get("Content-Length") or "").isdigit():
+                                total_bytes = int(head_resp.headers["Content-Length"])
+                        except Exception:
+                            pass
+
+                    if pid == "onedrive" and total_bytes <= 0:
+                        ram_acc = bytearray()
+                        max_ram = 128 * 1024 * 1024
+                        spill_fh = None
+                        try:
+                            async for piece in _iter_source_chunks_resumable(
+                                dl_client, source_url, request_headers, response, 0, is_paused_cb, chunk_size=65536
+                            ):
+                                if is_paused_cb and is_paused_cb():
+                                    return {"status": "paused"}
+                                if spill_fh is not None:
+                                    spill_fh.write(piece)
+                                else:
+                                    ram_acc.extend(piece)
+                                    if len(ram_acc) > max_ram:
+                                        tmp_fd, tmp_name = tempfile.mkstemp(prefix="omnivault_od_", suffix=".bin")
+                                        spill_file_path = Path(tmp_name)
+                                        spill_fh = os.fdopen(tmp_fd, "wb")
+                                        spill_fh.write(ram_acc)
+                                        ram_acc.clear()
+                        finally:
+                            if spill_fh is not None:
+                                spill_fh.close()
+
+                        if is_paused_cb and is_paused_cb():
+                            return {"status": "paused"}
+
+                        if spill_file_path is not None and spill_file_path.exists():
+                            total_bytes = spill_file_path.stat().st_size
+                            if total_bytes < 1024:
+                                raise ValueError(f"Streamed file is suspiciously small ({total_bytes} bytes)")
+                            session_uri, chunk_size, remote_path = await _open_cloud_upload_session(
+                                up_client, pid, pcfg, token_box, clean_plat, filename, total_bytes
+                            )
+                            sent = 0
+                            with open(spill_file_path, "rb") as sfh:
+                                while sent < total_bytes:
+                                    if is_paused_cb and is_paused_cb():
+                                        return {"status": "paused"}
+                                    slice_bytes = sfh.read(chunk_size)
+                                    if not slice_bytes:
+                                        break
+                                    t0 = time.monotonic()
+                                    is_last = (sent + len(slice_bytes)) >= total_bytes
+                                    sent = await _put_cloud_chunk_with_retry(
+                                        up_client, pid, pcfg, token_box, session_uri,
+                                        slice_bytes, sent, total_bytes, is_final=is_last,
+                                    )
+                                    if progress_cb:
+                                        elapsed = max(time.monotonic() - t0, 0.01)
+                                        progress_cb(sent, total_bytes, (len(slice_bytes) / (1024 * 1024)) / elapsed)
+                            return {
+                                "status": "completed",
+                                "provider": CLOUD_PROVIDER_META[pid]["name"],
+                                "remote_path": remote_path,
+                                "filename": filename,
+                                "total_bytes": total_bytes,
+                                "zero_local_disk": False,
+                            }
+
+                        buffered_all = bytes(ram_acc)
+                        total_bytes = len(buffered_all)
+                        if total_bytes < 1024:
+                            raise ValueError(f"Streamed file is suspiciously small ({total_bytes} bytes)")
+                        session_uri, chunk_size, remote_path = await _open_cloud_upload_session(
+                            up_client, pid, pcfg, token_box, clean_plat, filename, total_bytes
+                        )
+                        sent = 0
+                        for offset in range(0, total_bytes, chunk_size):
+                            if is_paused_cb and is_paused_cb():
+                                return {"status": "paused"}
+                            slice_bytes = buffered_all[offset : offset + chunk_size]
+                            t0 = time.monotonic()
+                            is_last = (offset + len(slice_bytes)) >= total_bytes
+                            sent = await _put_cloud_chunk_with_retry(
+                                up_client, pid, pcfg, token_box, session_uri,
+                                slice_bytes, sent, total_bytes, is_final=is_last,
+                            )
+                            if progress_cb:
+                                elapsed = max(time.monotonic() - t0, 0.01)
+                                progress_cb(sent, total_bytes, (len(slice_bytes) / (1024 * 1024)) / elapsed)
+                        return {
+                            "status": "completed",
+                            "provider": CLOUD_PROVIDER_META[pid]["name"],
+                            "remote_path": remote_path,
+                            "filename": filename,
+                            "total_bytes": total_bytes,
+                            "zero_local_disk": True,
+                        }
+
+                    if total_bytes > 0 and total_bytes < 1024:
+                        raise ValueError(f"Streamed file is suspiciously small ({total_bytes} bytes)")
+
+                    # Google Drive (known OR unknown Content-Length) & OneDrive (known Content-Length)
+                    session_uri, chunk_size, remote_path = await _open_cloud_upload_session(
+                        up_client, pid, pcfg, token_box, clean_plat, filename, total_bytes
+                    )
+
+                    sent = 0
+                    ram_buf = bytearray()
+                    async for net_chunk in _iter_source_chunks_resumable(
+                        dl_client, source_url, request_headers, response, total_bytes, is_paused_cb, chunk_size=131072
+                    ):
+                        if is_paused_cb and is_paused_cb():
+                            return {"status": "paused"}
+                        ram_buf.extend(net_chunk)
+                        # Keeping > chunk_size (at least 1 byte remaining) ensures only EOF sends total_bytes on unknown-length streams
+                        while len(ram_buf) > chunk_size:
+                            slice_bytes = bytes(ram_buf[:chunk_size])
+                            del ram_buf[:chunk_size]
+                            t0 = time.monotonic()
+                            sent = await _put_cloud_chunk_with_retry(
+                                up_client, pid, pcfg, token_box, session_uri,
+                                slice_bytes, sent, total_bytes, is_final=False,
+                            )
+                            if progress_cb:
+                                elapsed = max(time.monotonic() - t0, 0.01)
+                                progress_cb(sent, total_bytes or sent, (len(slice_bytes) / (1024 * 1024)) / elapsed)
+
+                    if is_paused_cb and is_paused_cb():
+                        return {"status": "paused"}
+
+                    final_total = total_bytes if total_bytes > 0 else (sent + len(ram_buf))
+                    if final_total < 1024:
+                        raise ValueError(f"Streamed file is suspiciously small ({final_total} bytes)")
+                    if ram_buf:
+                        slice_bytes = bytes(ram_buf)
+                        ram_buf.clear()
+                        t0 = time.monotonic()
+                        sent = await _put_cloud_chunk_with_retry(
+                            up_client, pid, pcfg, token_box, session_uri,
+                            slice_bytes, sent, final_total, is_final=True,
+                        )
                         if progress_cb:
-                            elapsed = max(time.monotonic() - t_start, 0.01)
-                            progress_cb(sent, total_bytes or sent, (sent / (1024 * 1024)) / elapsed)
-                        yield net_chunk
+                            elapsed = max(time.monotonic() - t0, 0.01)
+                            progress_cb(sent, final_total, (len(slice_bytes) / (1024 * 1024)) / elapsed)
+                    total_bytes = final_total
 
-                put_headers: Dict[str, str] = {"Content-Type": "application/octet-stream"}
-                if total_bytes > 0:
-                    put_headers["Content-Length"] = str(total_bytes)
-
-                try:
-                    put_resp = await client.put(target_url, content=_webdav_ram_stream(), headers=put_headers, auth=webdav_auth)
-                except asyncio.CancelledError:
-                    return {"status": "paused"}
-                if put_resp.status_code not in (200, 201, 204):
-                    raise RuntimeError(f"WebDAV PUT upload failed: HTTP {put_resp.status_code}")
-
-                return {
-                    "status": "completed",
-                    "provider": CLOUD_PROVIDER_META["webdav"]["name"],
-                    "remote_path": remote_path,
-                    "filename": filename,
-                    "total_bytes": total_bytes or sent,
-                    "zero_local_disk": True,
-                }
-
-            # Google Drive & OneDrive require exact Content-Length upfront
-            buffered_all: Optional[bytes] = None
-            if total_bytes <= 0:
-                ram_acc = bytearray()
-                max_ram = 128 * 1024 * 1024
-                async for piece in response.aiter_bytes(chunk_size=65536):
-                    if is_paused_cb and is_paused_cb():
-                        return {"status": "paused"}
-                    ram_acc.extend(piece)
-                    if len(ram_acc) > max_ram:
-                        raise RuntimeError("Mirror omitted Content-Length for >128 MB stream")
-                buffered_all = bytes(ram_acc)
-                total_bytes = len(buffered_all)
-
-            if total_bytes < 1024:
-                raise ValueError(f"Streamed file is suspiciously small ({total_bytes} bytes)")
-
-            session_uri, chunk_size, remote_path = await _open_cloud_upload_session(
-                client, pid, pcfg, token, clean_plat, filename, total_bytes
-            )
-
-            sent = 0
-            allowed_codes = (200, 201, 308) if pid == "gdrive" else (200, 201, 202)
-
-            async def _flush_chunk(buf_bytes: bytes) -> None:
-                nonlocal sent
-                if not buf_bytes:
-                    return
-                end = sent + len(buf_bytes) - 1
-                t0 = time.monotonic()
-                put_resp = await client.put(
-                    session_uri,
-                    content=buf_bytes,
-                    headers={
-                        "Content-Length": str(len(buf_bytes)),
-                        "Content-Range": f"bytes {sent}-{end}/{total_bytes}",
-                    },
-                )
-                if put_resp.status_code not in allowed_codes:
-                    raise RuntimeError(f"Cloud chunk upload failed: HTTP {put_resp.status_code}")
-                sent += len(buf_bytes)
-                if progress_cb:
-                    elapsed = max(time.monotonic() - t0, 0.01)
-                    progress_cb(sent, total_bytes, (len(buf_bytes) / (1024 * 1024)) / elapsed)
-
-            if buffered_all is not None:
-                for offset in range(0, total_bytes, chunk_size):
-                    if is_paused_cb and is_paused_cb():
-                        return {"status": "paused"}
-                    await _flush_chunk(buffered_all[offset : offset + chunk_size])
-            else:
-                ram_buf = bytearray()
-                async for net_chunk in response.aiter_bytes(chunk_size=131072):
-                    if is_paused_cb and is_paused_cb():
-                        return {"status": "paused"}
-                    ram_buf.extend(net_chunk)
-                    while len(ram_buf) >= chunk_size:
-                        slice_bytes = bytes(ram_buf[:chunk_size])
-                        del ram_buf[:chunk_size]
-                        await _flush_chunk(slice_bytes)
-                if ram_buf:
-                    await _flush_chunk(bytes(ram_buf))
-                    ram_buf.clear()
-
-    return {
-        "status": "completed",
-        "provider": CLOUD_PROVIDER_META[pid]["name"],
-        "remote_path": remote_path,
-        "filename": filename,
-        "total_bytes": total_bytes,
-        "zero_local_disk": True,
-    }
+        return {
+            "status": "completed",
+            "provider": CLOUD_PROVIDER_META[pid]["name"],
+            "remote_path": remote_path,
+            "filename": filename,
+            "total_bytes": total_bytes,
+            "zero_local_disk": True,
+        }
+    finally:
+        if spill_file_path and spill_file_path.exists():
+            try:
+                spill_file_path.unlink()
+            except Exception:
+                pass
 
 
 async def upload_file_to_cloud_api(
@@ -2238,7 +2640,8 @@ async def upload_file_to_cloud_api(
                 progress_cb=progress_cb,
             )
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        up_timeout = httpx.Timeout(connect=30.0, read=180.0, write=180.0, pool=30.0)
+        async with httpx.AsyncClient(timeout=up_timeout, follow_redirects=True) as client:
             if pid == "webdav":
                 webdav_base, webdav_auth = _webdav_auth_and_base(pcfg)
                 if not webdav_base:
@@ -2283,9 +2686,9 @@ async def upload_file_to_cloud_api(
             if not token:
                 raise ValueError(f"No API access token configured for {pid}")
 
-            allowed_codes = (200, 201, 308) if pid == "gdrive" else (200, 201, 202)
+            token_box = {"token": token}
             session_uri, chunk_size, remote_path = await _open_cloud_upload_session(
-                client, pid, pcfg, token, clean_plat, upload_path.name, total_bytes
+                client, pid, pcfg, token_box, clean_plat, upload_path.name, total_bytes
             )
             sent = 0
             with open(upload_path, "rb") as f:
@@ -2293,19 +2696,12 @@ async def upload_file_to_cloud_api(
                     chunk = f.read(chunk_size)
                     if not chunk:
                         break
-                    end = sent + len(chunk) - 1
                     t0 = time.monotonic()
-                    put_resp = await client.put(
-                        session_uri,
-                        content=chunk,
-                        headers={
-                            "Content-Length": str(len(chunk)),
-                            "Content-Range": f"bytes {sent}-{end}/{total_bytes}",
-                        },
+                    is_last = (sent + len(chunk)) >= total_bytes
+                    sent = await _put_cloud_chunk_with_retry(
+                        client, pid, pcfg, token_box, session_uri,
+                        chunk, sent, total_bytes, is_final=is_last,
                     )
-                    if put_resp.status_code not in allowed_codes:
-                        raise RuntimeError(f"Cloud chunk upload failed: HTTP {put_resp.status_code}")
-                    sent += len(chunk)
                     if progress_cb:
                         elapsed = max(time.monotonic() - t0, 0.01)
                         progress_cb(sent, total_bytes, (len(chunk) / (1024 * 1024)) / elapsed)

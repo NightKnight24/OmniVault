@@ -27,8 +27,18 @@ from app.routers import games as games_router
 from app.routers.covers import _detect_verified_image
 from app.scrapers.providers.stremio_addon_provider import StremioAddonProvider
 from app.scrapers.providers.torznab_provider import TorznabSearchProvider
-from app.services.downloader import _safe_extract_zip
-from app.services.mirror_resolver import _platform_conflicts, build_release_bundles
+from app.services import cloud_storage_service as cloud_svc
+from app.services import realdebrid_service as rd_svc
+from app.services.downloader import (
+    _is_valid_failover_candidate,
+    _safe_extract_zip,
+    extract_and_resolve_rom_files,
+)
+from app.services.mirror_resolver import (
+    _infer_release_role,
+    _platform_conflicts,
+    build_release_bundles,
+)
 from app.services.torrent_policy import check_torrent_download_allowed, normalize_torrent_mode
 from app.services.url_validation import ALLOWED_COVER_HOSTS, make_ssrf_redirect_hook, validate_url
 
@@ -421,6 +431,243 @@ class SecurityAndCoreTests(unittest.TestCase):
             games_router._PLATFORM_CANONICAL_MAP.clear()
             games_router._GENRE_CANONICAL_MAP.clear()
             conn.close()
+
+    def test_realdebrid_resolve_magnet_files_keeps_all_game_files(self):
+        class FakeRDResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class FakeRDClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, **kwargs):
+                if url.endswith("/torrents/addMagnet"):
+                    return FakeRDResp(201, {"id": "tor123"})
+                if "/torrents/selectFiles/" in url:
+                    return FakeRDResp(204, {})
+                return FakeRDResp(404, {})
+
+            async def get(self, url, **kwargs):
+                return FakeRDResp(
+                    200,
+                    {
+                        "status": "downloaded",
+                        "files": [
+                            {"id": 1, "path": "/Readme.nfo", "bytes": 1024, "selected": 1},
+                            {"id": 2, "path": "/Game [DLC].nsp", "bytes": 50_000_000, "selected": 1},
+                            {"id": 3, "path": "/Game [UPD v1.2].nsp", "bytes": 200_000_000, "selected": 1},
+                            {"id": 4, "path": "/Game [Base].nsp", "bytes": 4_000_000_000, "selected": 1},
+                        ],
+                        "links": [
+                            "https://real-debrid.com/d/NFO",
+                            "https://real-debrid.com/d/DLC",
+                            "https://real-debrid.com/d/UPD",
+                            "https://real-debrid.com/d/BASE",
+                        ],
+                    },
+                )
+
+            async def delete(self, url, **kwargs):
+                return FakeRDResp(204, {})
+
+        async def _fake_unrestrict(link):
+            mapping = {
+                "https://real-debrid.com/d/BASE": {"download": "https://cdn.example/base.nsp", "filename": "Game [Base].nsp", "filesize": 4_000_000_000},
+                "https://real-debrid.com/d/UPD": {"download": "https://cdn.example/upd.nsp", "filename": "Game [UPD v1.2].nsp", "filesize": 200_000_000},
+                "https://real-debrid.com/d/DLC": {"download": "https://cdn.example/dlc.nsp", "filename": "Game [DLC].nsp", "filesize": 50_000_000},
+            }
+            return mapping.get(link)
+
+        with (
+            patch.object(rd_svc, "_get_rd_credentials", return_value={"enabled": True, "api_key": "k"}),
+            patch.object(rd_svc.httpx, "AsyncClient", return_value=FakeRDClient()),
+            patch.object(rd_svc, "unrestrict_link", side_effect=_fake_unrestrict),
+        ):
+            files = asyncio.run(rd_svc.resolve_magnet_files("magnet:?xt=urn:btih:" + ("a" * 40)))
+
+        self.assertEqual([f["release_role"] for f in files], ["base", "update", "dlc"])
+        self.assertEqual([f["filename"] for f in files], ["Game [Base].nsp", "Game [UPD v1.2].nsp", "Game [DLC].nsp"])
+
+    def test_cloud_filename_truncation_guard(self):
+        full_fb = "Pokemon Legends Z-A [0100F43008C44000][v0][Base].nsp"
+        # Server truncated filename to 50 chars and lost .nsp
+        cut_50 = full_fb[:50]
+        self.assertEqual(len(cut_50), 50)
+        resolved = cloud_svc.resolve_safe_cloud_filename(
+            full_fb,
+            f'attachment; filename="{cut_50}"',
+            "https://cdn.example/dl/123",
+            "Switch2",
+        )
+        self.assertEqual(resolved, full_fb)
+
+        # Generic fallback still repairs truncated CD by restoring platform default .nsp
+        repaired = cloud_svc.resolve_safe_cloud_filename(
+            "rom_archive.zip",
+            f'attachment; filename="{cut_50}"',
+            "https://cdn.example/dl/123",
+            "Switch2",
+        )
+        self.assertTrue(repaired.endswith(".nsp"))
+        self.assertIn("Pokemon Legends Z-A", repaired)
+
+        # RFC 5987 filename* wins when complete
+        rfc_res = cloud_svc.resolve_safe_cloud_filename(
+            "rom_archive.zip",
+            'attachment; filename="short"; filename*=UTF-8\'\'Metroid%20Prime%204%20%5BBase%5D.nsp',
+            "https://cdn.example/dl/999",
+            "Switch2",
+        )
+        self.assertEqual(rfc_res, "Metroid Prime 4 [Base].nsp")
+
+    def test_gdrive_resumable_upload_retry_unknown_length_and_quota(self):
+        # 1. Retry after 503 with 308 Range probe recovery
+        class RetryFakeClient:
+            def __init__(self):
+                self.calls = []
+
+            async def put(self, url, content=b"", headers=None):
+                self.calls.append(dict(headers or {}))
+                req = httpx.Request("PUT", url)
+                if len(self.calls) == 1:
+                    return httpx.Response(503, text="backendError", request=req)
+                if len(self.calls) == 2:
+                    return httpx.Response(308, headers={"Range": "bytes=0-1023"}, request=req)
+                return httpx.Response(200, request=req)
+
+        rc = RetryFakeClient()
+        with patch.object(cloud_svc.asyncio, "sleep", return_value=None):
+            new_sent = asyncio.run(
+                cloud_svc._put_cloud_chunk_with_retry(
+                    rc,
+                    "gdrive",
+                    {"refresh_token": ""},
+                    {"token": "tok"},
+                    "https://upload.example/session",
+                    b"x" * 2048,
+                    0,
+                    2048,
+                    is_final=True,
+                )
+            )
+        self.assertEqual(new_sent, 2048)
+        self.assertEqual(rc.calls[1]["Content-Range"], "bytes */2048")
+        # Third call resumes only unacknowledged tail bytes 1024-2047
+        self.assertEqual(rc.calls[2]["Content-Range"], "bytes 1024-2047/2048")
+
+        # 2. 403 storageQuotaExceeded raises CloudStorageQuotaError immediately
+        class QuotaFakeClient:
+            async def put(self, url, content=b"", headers=None):
+                req = httpx.Request("PUT", url)
+                return httpx.Response(403, text='{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}', request=req)
+
+        with self.assertRaises(cloud_svc.CloudStorageQuotaError):
+            asyncio.run(
+                cloud_svc._put_cloud_chunk_with_retry(
+                    QuotaFakeClient(),
+                    "gdrive",
+                    {"refresh_token": ""},
+                    {"token": "tok"},
+                    "https://upload.example/session",
+                    b"x" * 2048,
+                    0,
+                    2048,
+                    is_final=True,
+                )
+            )
+
+        # 3. Google Drive streaming succeeds when mirror omits Content-Length
+        captured_ranges = []
+        payload_bytes = b"A" * 4096
+
+        class UnknownLenStreamResp:
+            status_code = 200
+            headers = {"Content-Type": "application/octet-stream", "Content-Disposition": 'attachment; filename="Demo [Base].nsp"'}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, chunk_size=131072):
+                for off in range(0, len(payload_bytes), 1024):
+                    yield payload_bytes[off : off + 1024]
+
+        class UnknownLenClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, headers=None):
+                return UnknownLenStreamResp()
+
+            async def put(self, url, content=b"", headers=None):
+                captured_ranges.append((headers or {}).get("Content-Range"))
+                return httpx.Response(200, request=httpx.Request("PUT", url))
+
+        async def _fake_open_session(up_client, pid, pcfg, token_box, clean_plat, filename, total_bytes):
+            self.assertEqual(total_bytes, 0)
+            return ("https://upload.example/s1", 2048, f"Google Drive:/OmniVault/ROMs/{clean_plat}/{filename}")
+
+        with (
+            patch.object(cloud_svc, "_load_raw_cloud_config", return_value={"default_target": "gdrive", "providers": {"gdrive": {"access_token": "tok", "prefer_api": True}}}),
+            patch.object(cloud_svc, "_find_rclone_binary", return_value=None),
+            patch.object(cloud_svc.httpx, "AsyncClient", return_value=UnknownLenClient()),
+            patch.object(cloud_svc, "_open_cloud_upload_session", side_effect=_fake_open_session),
+        ):
+            res = asyncio.run(
+                cloud_svc.stream_url_to_cloud_api(
+                    provider_id="gdrive",
+                    source_url="https://mirror.example/game.nsp",
+                    request_headers={},
+                    fallback_filename="Demo [Base].nsp",
+                    platform="Switch2",
+                )
+            )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["total_bytes"], 4096)
+        self.assertEqual(captured_ranges, ["bytes 0-2047/*", "bytes 2048-4095/4096"])
+
+    def test_failover_excludes_updates_and_pc_gog_archives(self):
+        self.assertTrue(_platform_conflicts("Resident.Evil-GOG.rar", "Switch2", "Resident Evil"))
+        self.assertTrue(_platform_conflicts("Some.Game.FitGirl.Repack.rar", "Switch", "Some Game"))
+        self.assertEqual(_infer_release_role("Game [UPD]", "", "Game [0100123456789800].nsp"), "update")
+        self.assertEqual(_infer_release_role("Game DLC Pack", "", "Game [0100123456789001].nsp"), "dlc")
+        self.assertEqual(_infer_release_role("Game [Base].nsp", "", "Game [0100123456789000][v0].nsp"), "base")
+
+        seen = {"https://dead.example/base.nsp"}
+        bad_pc = {"title": "Resident Evil", "filename": "Resident.Evil-GOG.rar", "direct_url": "https://cdn.example/re-gog.rar", "is_direct": True}
+        bad_upd = {"title": "Resident Evil [Update v1.2]", "filename": "RE_UPD.nsp", "direct_url": "https://cdn.example/re-upd.nsp", "is_direct": True, "release_role": "update"}
+        good_base = {"title": "Resident Evil [Base]", "filename": "Resident Evil [Base].nsp", "direct_url": "https://cdn.example/re-base.nsp", "is_direct": True, "release_role": "base"}
+
+        self.assertFalse(_is_valid_failover_candidate(bad_pc, "Switch2", "Resident Evil", "base", seen))
+        self.assertFalse(_is_valid_failover_candidate(bad_upd, "Switch2", "Resident Evil", "base", seen))
+        self.assertTrue(_is_valid_failover_candidate(good_base, "Switch2", "Resident Evil", "base", seen))
+
+    def test_extract_and_resolve_rom_files_multi_file_switch_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / "Metroid_Pack.zip"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("Metroid [Base].nsp", b"B" * 2048)
+                zf.writestr("Metroid [UPD v1.1].nsp", b"U" * 1024)
+                zf.writestr("Metroid [DLC].nsp", b"D" * 512)
+            zip_path.write_bytes(buf.getvalue())
+
+            resolved = extract_and_resolve_rom_files(zip_path, "Metroid", "Switch2")
+            self.assertEqual([p.name for p in resolved], ["Metroid [Base].nsp", "Metroid [UPD v1.1].nsp", "Metroid [DLC].nsp"])
+            self.assertFalse(zip_path.exists())
 
 
 if __name__ == "__main__":

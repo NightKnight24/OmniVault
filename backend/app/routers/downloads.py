@@ -168,7 +168,7 @@ def _scan_installed_games_sync() -> List[Dict[str, Any]]:
         ".zip", ".7z", ".rar", ".sfc", ".smc", ".nes", ".z64", ".n64", ".v64",
         ".gba", ".gb", ".gbc", ".nds", ".dsi", ".iso", ".chd", ".rvz", ".cso", ".gcm",
         ".pce", ".sms", ".gg", ".a26", ".a78", ".md", ".gen", ".bin", ".cue", ".pbp",
-        ".3ds", ".cia", ".vpk", ".pkg", ".nsp", ".xci", ".wux", ".wud", ".rpx", ".xbe", ".xex",
+        ".3ds", ".cia", ".vpk", ".pkg", ".nsp", ".xci", ".nsz", ".xcz", ".wux", ".wud", ".rpx", ".xbe", ".xex",
         ".dmg", ".exe", ".msi", ".toast", ".img",
     }
 
@@ -474,24 +474,27 @@ async def start_download(payload: Dict[str, Any] = Body(...)):
     if is_temp_or_dead:
         mirrors = await mirror_resolver.get_rom_mirrors(game["title"], game["platform"])
         if mirrors:
-            # Mirrors arrive strictly ranked (Real-Debrid priority when active, else fastest direct CDN -> top-seeded torrent)
+            # Mirrors arrive strictly ranked (Base-Game priority + zero platform conflicts)
+            from ..services.mirror_resolver import _infer_release_role, _platform_conflicts
             from ..services.realdebrid_service import is_realdebrid_active, is_hoster_url
             rd_active = is_realdebrid_active()
-            selected = None
+            eligible: List[Dict[str, Any]] = []
             for m in mirrors:
                 cand_url = str(m.get("direct_url") or "").strip()
-                if not cand_url:
+                if not cand_url or "filecrypt.cc" in cand_url.lower():
                     continue
-                cand_low = cand_url.lower()
-                if "filecrypt.cc" in cand_low:
+                meta_txt = f"{m.get('title', '')} {m.get('filename', '')} {m.get('source_name', '')} {cand_url}"
+                if _platform_conflicts(meta_txt, game["platform"], query_title=game["title"]):
                     continue
-                is_tor = cand_url.startswith("magnet:") or cand_low.endswith(".torrent")
-                if is_tor:
-                    selected = m
-                    break
-                if m.get("is_direct") and (rd_active or not is_hoster_url(cand_url)):
-                    selected = m
-                    break
+                is_tor = cand_url.startswith("magnet:") or cand_url.lower().endswith(".torrent")
+                if is_tor or (m.get("is_direct") and (rd_active or not is_hoster_url(cand_url))):
+                    eligible.append(m)
+
+            base_only = [
+                m for m in eligible
+                if (m.get("release_role") or _infer_release_role(m.get("title", ""), m.get("source_name", ""), m.get("filename", ""))) == "base"
+            ]
+            selected = base_only[0] if base_only else (eligible[0] if eligible else None)
 
             if selected:
                 sel_url = str(selected["direct_url"]).strip()

@@ -814,7 +814,7 @@ _PLATFORM_CONFLICT_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("XBOXONE", re.compile(r"\bxbox\s*one\b", re.I)),
     ("XBOXSERIESX", re.compile(r"\bxbox\s*series\b", re.I)),
     ("DREAMCAST", re.compile(r"\bdreamcast\b", re.I)),
-    ("WINDOWS", re.compile(r"[\[\(]\s*(?:pc|windows|win64|win32)\s*[\]\)]|\.(?:exe|msi)\b", re.I)),
+    ("WINDOWS", re.compile(r"[\[\(]\s*(?:pc|windows|win64|win32)\s*[\]\)]|\.(?:exe|msi)\b|(?:^|[\s\.\-_\[\(])(?:gog|fitgirl|dodi|elamigos|codex|rune|tenoke|skidrow|plaza|empress|steamrip|win64|win32|pc[\s._-]repack|pc[\s._-]version)(?:$|[\s\.\-_\]\)])", re.I)),
     ("MACOS", re.compile(r"[\[\(]\s*(?:mac|macos|osx)\s*[\]\)]|\.dmg\b", re.I)),
 ]
 
@@ -878,10 +878,12 @@ def _infer_release_role(title: str, source_name: str = "", filename: str = "") -
     combined = f"{source_name} {title} {filename}".lower()
     if any(k in combined for k in ("backport", "[fix", "fix pkg", "backport / fix")):
         return "backport"
-    if re.search(r"\b(dlc|addon|add-on)\b", combined):
+    if re.search(r"\b(dlc|addon|add-on)\b", combined) or re.search(r"\[0100[0-9a-f]{9}(?!000|800)[0-9a-f]{3}\]", combined):
         return "dlc"
-    if re.search(r"\b(update|patch)\b", combined) or (
-        re.search(r"\bv\d+(?:\.\d+)*\b", combined) and not re.search(r"\bbase\b", combined)
+    if (
+        re.search(r"\b(update|upd|patch)\b", combined)
+        or re.search(r"\[0100[0-9a-f]{9}800\]", combined)
+        or (re.search(r"\bv\d+(?:\.\d+)*\b", combined) and not re.search(r"\bbase\b", combined))
     ):
         return "update"
     return "base"
@@ -1027,16 +1029,10 @@ def _extract_hoster_links(
     return extracted
 
 
-def _stream_part_rank(title: str, source_name: str) -> int:
+def _stream_part_rank(title: str, source_name: str, filename: str = "") -> int:
     """Orders Base Game (0) ahead of Updates/Patches (1), DLC (2), and Backports/Fixes (3)."""
-    combined = f"{source_name} {title}".lower()
-    if any(k in combined for k in ("backport", "[fix", "fix pkg", "backport / fix")):
-        return 3
-    if re.search(r"\b(dlc|addon|add-on)\b", combined):
-        return 2
-    if re.search(r"\b(update|patch)\b", combined):
-        return 1
-    return 0
+    role = _infer_release_role(title, source_name, filename)
+    return {"base": 0, "update": 1, "dlc": 2, "backport": 3}.get(role, 0)
 
 
 async def _probe_direct_speed(url: str) -> Dict[str, Any]:

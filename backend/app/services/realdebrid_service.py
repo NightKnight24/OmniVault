@@ -420,12 +420,27 @@ async def unrestrict_link(url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-async def resolve_magnet(magnet_uri: str, poll_timeout: float = 20.0) -> Optional[Dict[str, Any]]:
+def _role_sort_order(role: str) -> int:
+    return {"base": 0, "update": 1, "dlc": 2, "backport": 3}.get((role or "base").lower(), 4)
+
+
+async def resolve_magnet_files(
+    magnet_uri: str,
+    poll_timeout: float = 20.0,
+    max_files: int = 32,
+) -> List[Dict[str, Any]]:
+    """
+    Resolves a cached magnet via Real-Debrid and returns all unrestricted game files
+    (Base + Update + DLC + multi-part archives), excluding .txt/.nfo/image junk,
+    sorted so Base Game comes first (largest first), followed by Updates, then DLCs.
+    """
     creds = _get_rd_credentials()
     if not creds["enabled"] or not magnet_uri.startswith("magnet:"):
-        return None
+        return []
     key = creds["api_key"]
     headers = {"Authorization": f"Bearer {key}"}
+
+    from .mirror_resolver import _infer_release_role
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
@@ -435,10 +450,10 @@ async def resolve_magnet(magnet_uri: str, poll_timeout: float = 20.0) -> Optiona
                 data={"magnet": magnet_uri},
             )
             if add_resp.status_code not in (200, 201):
-                return None
+                return []
             torrent_id = add_resp.json().get("id")
             if not torrent_id:
-                return None
+                return []
 
             # Select all files so cached torrents immediately populate links
             await client.post(
@@ -459,27 +474,45 @@ async def resolve_magnet(magnet_uri: str, poll_timeout: float = 20.0) -> Optiona
                     status = info.get("status", "")
                     links = info.get("links") or []
                     if status == "downloaded" and links:
-                        candidate_links = list(links)
-                        if len(links) > 1:
-                            selected_files = [
-                                f for f in (info.get("files") or []) if int(f.get("selected") or 0) == 1
+                        selected_files = [
+                            f for f in (info.get("files") or []) if int(f.get("selected") or 0) == 1
+                        ]
+                        entries: List[Tuple[int, int, str, str, str]] = []
+                        if len(selected_files) == len(links):
+                            non_junk = [
+                                (f, links[idx])
+                                for idx, f in enumerate(selected_files)
+                                if not str(f.get("path", "")).lower().endswith(_NON_GAME_EXTENSIONS)
                             ]
-                            if len(selected_files) == len(links):
-                                paired = [
-                                    (
-                                        not str(f.get("path", "")).lower().endswith(_NON_GAME_EXTENSIONS),
-                                        int(f.get("bytes") or 0),
-                                        links[idx],
-                                    )
-                                    for idx, f in enumerate(selected_files)
-                                ]
-                                paired.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                                candidate_links = [item[2] for item in paired]
+                            kept = non_junk if non_junk else [(f, links[idx]) for idx, f in enumerate(selected_files)]
+                            for f, lnk in kept:
+                                path_str = str(f.get("path") or "")
+                                role = _infer_release_role(path_str, "", path_str)
+                                entries.append((
+                                    _role_sort_order(role),
+                                    -int(f.get("bytes") or 0),
+                                    path_str.lower(),
+                                    role,
+                                    path_str,
+                                    lnk,
+                                ))
+                            entries.sort(key=lambda item: (item[0], item[1], item[2]))
+                        else:
+                            for idx, lnk in enumerate(links):
+                                entries.append((0, 0, f"{idx:04d}", "base", "", lnk))
 
-                        for link in candidate_links[:4]:
-                            unrestricted = await unrestrict_link(link)
-                            if unrestricted:
-                                return unrestricted
+                        resolved_files: List[Dict[str, Any]] = []
+                        for _ro, _neg_b, _pl, role, orig_path, lnk in entries[:max_files]:
+                            unrestricted = await unrestrict_link(lnk)
+                            if unrestricted and unrestricted.get("download"):
+                                item_out = dict(unrestricted)
+                                if orig_path and not item_out.get("filename"):
+                                    item_out["filename"] = orig_path.rsplit("/", 1)[-1]
+                                item_out["release_role"] = role
+                                item_out["original_path"] = orig_path
+                                resolved_files.append(item_out)
+                        if resolved_files:
+                            return resolved_files
                         break
                     if status in ("magnet_error", "error", "virus", "dead"):
                         break
@@ -493,4 +526,9 @@ async def resolve_magnet(magnet_uri: str, poll_timeout: float = 20.0) -> Optiona
                 pass
     except Exception as e:
         print(f"[Real-Debrid Magnet Error]: {e}")
-    return None
+    return []
+
+
+async def resolve_magnet(magnet_uri: str, poll_timeout: float = 20.0) -> Optional[Dict[str, Any]]:
+    files = await resolve_magnet_files(magnet_uri, poll_timeout=poll_timeout)
+    return files[0] if files else None
