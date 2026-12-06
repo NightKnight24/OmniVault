@@ -602,6 +602,7 @@ def _is_valid_failover_candidate(
             mirror.get("title"),
             mirror.get("filename"),
             mirror.get("source_name"),
+            mirror.get("page_url"),
             cand_url,
         )
     )
@@ -648,7 +649,7 @@ async def download_torrent_worker(
         seen_urls.add(magnet_or_torrent)
     try:
         from .cloud_storage_service import CloudUploadFatalError, resolve_safe_cloud_filename
-        from .mirror_resolver import _infer_release_role, _stream_part_rank
+        from .mirror_resolver import _infer_release_role, _platform_conflicts, _stream_part_rank
         from .realdebrid_service import is_realdebrid_active, resolve_magnet_files
         from .torrent_policy import check_torrent_download_allowed, get_torrent_mode
 
@@ -672,6 +673,17 @@ async def download_torrent_worker(
             update_db_download(download_id, rd_state)
             rd_files = await resolve_magnet_files(magnet_or_torrent)
             if rd_files:
+                filtered_rd = [
+                    fe for fe in rd_files
+                    if not _platform_conflicts(
+                        f"{fe.get('original_path') or ''} {fe.get('filename') or ''}",
+                        platform,
+                        query_title=game_title,
+                    )
+                ]
+                if not filtered_rd:
+                    raise ValueError(f"Magnet contents conflict with target platform {platform}")
+                rd_files = filtered_rd
                 target_id = dest_meta.get("target_id") if dest_meta else None
                 base_clean_title = re.sub(r"\s*\[(Base|Update|DLC|Backport)(?:\s+Part\s+\d+)?\]$", "", game_title or "").strip() or (game_title or "ROM")
 
@@ -1064,12 +1076,16 @@ async def download_file_worker(
             update_db_download(download_id, rd_state)
             rd_res = await unrestrict_link(url)
             if rd_res and rd_res.get("download"):
+                from .mirror_resolver import _platform_conflicts
+                rd_real_name = str(rd_res.get("filename") or "").strip()
+                if rd_real_name and _platform_conflicts(rd_real_name, platform, query_title=game_title):
+                    raise ValueError(f"Real-Debrid returned wrong-platform file '{rd_real_name}' for {platform}")
                 url = rd_res["download"]
                 seen_urls.add(url)
-                if rd_res.get("filename"):
+                if rd_real_name:
                     safe_name = resolve_safe_cloud_filename(
                         dest_path.name,
-                        f'filename="{rd_res["filename"]}"',
+                        f'filename="{rd_real_name}"',
                         url,
                         platform,
                     )

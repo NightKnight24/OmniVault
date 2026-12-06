@@ -7,31 +7,48 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from .base import BaseSearchProvider
-from ...services.mirror_resolver import _platform_conflicts, title_matches_game
+from ...services.mirror_resolver import (
+    _has_positive_platform_evidence,
+    _platform_conflicts,
+    title_matches_game,
+)
 
 DEFAULT_PLATFORM_TAGS: Dict[str, List[str]] = {
-    "Xbox360": ["Xbox 360", "XBOX360", "360"],
+    "XboxSeriesX": ["Xbox Series", "XSX"],
+    "XboxOne": ["Xbox One"],
+    "Xbox360": ["Xbox 360", "XBOX360", "X360"],
     "Xbox": ["Xbox"],
-    "PS5": ["PS5"],
-    "PS3": ["PS3"],
-    "PS4": ["PS4", "PKG"],
-    "PS2": ["PS2"],
+    "PS5": ["PS5", "PlayStation 5"],
+    "PS4": ["PS4", "PlayStation 4", "PKG"],
+    "PS3": ["PS3", "PlayStation 3"],
+    "PS2": ["PS2", "PlayStation 2"],
     "PS1": ["PS1", "PSX"],
     "PSP": ["PSP"],
     "PSVita": ["PSVita", "PS Vita", "Vita"],
     "Windows": ["PC", "Windows"],
     "macOS": ["macOS", "Mac"],
     "Switch": ["Switch", "NSP", "XCI"],
-    "Switch2": ["Switch 2", "Switch2", "Switch"],
+    "Switch2": ["Switch 2", "Switch2", "NSW2"],
     "Wii": ["Wii"],
     "WiiU": ["Wii U", "WiiU"],
-    "GameCube": ["GameCube", "GC"],
-    "3DS": ["3DS"],
-    "NDS": ["NDS", "DS"],
+    "GameCube": ["GameCube", "GCN"],
     "N64": ["N64"],
-    "Dreamcast": ["Dreamcast", "DC"],
-    "Saturn": ["Saturn"],
+    "SNES": ["SNES", "Super Nintendo"],
+    "NES": ["NES"],
+    "3DS": ["3DS"],
+    "NDS": ["NDS", "Nintendo DS"],
     "GBA": ["GBA"],
+    "GBC": ["GBC"],
+    "GB": ["Game Boy", "GB"],
+    "Genesis": ["Genesis", "Mega Drive"],
+    "Saturn": ["Saturn"],
+    "Dreamcast": ["Dreamcast"],
+    "MasterSystem": ["Master System"],
+    "GameGear": ["Game Gear"],
+    "Arcade": ["Arcade", "MAME"],
+    "NeoGeo": ["Neo Geo"],
+    "TG16": ["TurboGrafx", "PC Engine"],
+    "Atari2600": ["Atari 2600"],
 }
 
 DEFAULT_PUBLIC_TRACKERS = [
@@ -106,6 +123,7 @@ class JsonTorrentApiProvider(BaseSearchProvider):
             return []
 
         p_up = (platform or "").strip().upper()
+        is_specific_console = bool(p_up and p_up not in ("ALL", "RETRO", "WINDOWS"))
         if p_up in ("", "ALL", "RETRO"):
             tags = []
         else:
@@ -119,7 +137,8 @@ class JsonTorrentApiProvider(BaseSearchProvider):
         query_candidates: List[str] = []
         for tag in tags:
             query_candidates.append(f"{clean_q} {tag}")
-        query_candidates.append(clean_q)
+        if not is_specific_console:
+            query_candidates.append(clean_q)
 
         if " - " in query or ":" in query:
             base_raw = query.split(" - ")[0].split(":")[0]
@@ -133,7 +152,8 @@ class JsonTorrentApiProvider(BaseSearchProvider):
             ):
                 for tag in tags[:1]:
                     query_candidates.append(f"{base_q} {tag}")
-                query_candidates.append(base_q)
+                if not is_specific_console:
+                    query_candidates.append(base_q)
 
         unique_queries = list(dict.fromkeys(query_candidates))[:4]
         results: List[Dict[str, Any]] = []
@@ -164,6 +184,8 @@ class JsonTorrentApiProvider(BaseSearchProvider):
                         if not name or name == "No results returned":
                             continue
                         if _platform_conflicts(name, platform, query_title=query):
+                            continue
+                        if is_specific_console and not _has_positive_platform_evidence(name, platform):
                             continue
                         matched, m_score = title_matches_game(query, name, platform=platform, strict=True)
                         if not matched:

@@ -8,7 +8,11 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from .base import BaseSearchProvider
-from ...services.mirror_resolver import _platform_conflicts, title_matches_game
+from ...services.mirror_resolver import (
+    _has_positive_platform_evidence,
+    _platform_conflicts,
+    title_matches_game,
+)
 
 DEFAULT_PUBLIC_TRACKERS = [
     "udp://open.stealth.si:80/announce",
@@ -83,10 +87,12 @@ class RssTorrentFeedProvider(BaseSearchProvider):
 
         queries: List[str] = []
         p_up = (platform or "").strip().upper()
+        is_specific_console = bool(p_up and p_up not in ("ALL", "RETRO", "WINDOWS"))
+        tag = "Switch 2" if p_up == "SWITCH2" else (platform or "").strip()
         if p_up and p_up not in ("ALL", "RETRO"):
-            tag = "Switch" if p_up == "SWITCH2" else platform.strip()
             queries.append(f"{clean_q} {tag}")
-        queries.append(clean_q)
+        if not is_specific_console:
+            queries.append(clean_q)
         if " - " in query or ":" in query:
             base_raw = query.split(" - ")[0].split(":")[0]
             base_q = _normalize_rss_query(base_raw)
@@ -97,7 +103,10 @@ class RssTorrentFeedProvider(BaseSearchProvider):
                 and len(base_q.split()) >= 2
                 and all(d in re.findall(r"\b\d+\b", base_q) for d in q_digits)
             ):
-                queries.append(base_q)
+                if is_specific_console and tag:
+                    queries.append(f"{base_q} {tag}")
+                else:
+                    queries.append(base_q)
         queries = list(dict.fromkeys(queries))[:3]
 
         results: List[Dict[str, Any]] = []
@@ -128,6 +137,8 @@ class RssTorrentFeedProvider(BaseSearchProvider):
                         if title in seen_titles:
                             continue
                         if _platform_conflicts(title, platform, query_title=query):
+                            continue
+                        if is_specific_console and not _has_positive_platform_evidence(title, platform):
                             continue
                         matched, m_score = title_matches_game(query, title, platform=platform, strict=True)
                         if not matched:

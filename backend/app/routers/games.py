@@ -1336,10 +1336,17 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
         conn.commit()
         conn.close()
 
-    # If the catalog has a direct URL not already in mirrors, include as fallback
+    # If the catalog has a non-conflicting direct URL not already in mirrors, include as fallback
+    from ..services.mirror_resolver import _has_positive_platform_evidence, _platform_conflicts
     cat_url = row["direct_download_url"]
     if cat_url and not source_id:
-        if not any(s.get("direct_url") == cat_url for s in mirrors):
+        cat_clean = str(cat_url).strip()
+        p_up = (platform or "").strip().upper()
+        cat_conflicts = _platform_conflicts(urllib.parse.unquote(cat_clean), platform, query_title=title)
+        if not cat_conflicts and cat_clean.startswith("magnet:") and p_up and p_up not in ("ALL", "RETRO", "WINDOWS"):
+            if not _has_positive_platform_evidence(urllib.parse.unquote(cat_clean), platform):
+                cat_conflicts = True
+        if not cat_conflicts and not any(s.get("direct_url") == cat_url for s in mirrors):
             mirrors.append({
                 "id": f"mirror-{len(mirrors)+1}",
                 "title": f"{title} (Catalog Direct)",

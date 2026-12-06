@@ -4,7 +4,39 @@ import xml.etree.ElementTree as ET
 import urllib.parse
 from typing import List, Dict, Any, Optional
 from .base import BaseSearchProvider
-from ...services.mirror_resolver import title_matches_game
+from ...services.mirror_resolver import (
+    _has_positive_platform_evidence,
+    _platform_conflicts,
+    title_matches_game,
+)
+
+_TORZNAB_CAT_PLATFORM: Dict[str, str] = {
+    "1010": "NDS",
+    "1020": "PSP",
+    "1030": "WII",
+    "1040": "XBOX",
+    "1050": "XBOX360",
+    "1070": "XBOX360",
+    "1080": "PS3",
+    "1110": "3DS",
+    "1120": "PSVITA",
+    "1130": "WIIU",
+    "1140": "XBOXONE",
+    "1180": "PS4",
+    "4050": "WINDOWS",
+}
+
+
+def _cats_conflict_and_match(cat_values: List[str], platform: str) -> tuple:
+    p_up = (platform or "").strip().upper()
+    if not p_up or p_up in ("ALL", "RETRO"):
+        return False, True
+    mapped = {_TORZNAB_CAT_PLATFORM[str(c).strip()] for c in cat_values if str(c).strip() in _TORZNAB_CAT_PLATFORM}
+    if not mapped:
+        return False, False
+    if p_up in mapped:
+        return False, True
+    return True, False
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -68,7 +100,10 @@ class TorznabSearchProvider(BaseSearchProvider):
         if not clean_query:
             return []
 
-        search_query = f"{clean_query} {platform}".strip()
+        p_up = (platform or "").strip().upper()
+        is_specific_console = bool(p_up and p_up not in ("ALL", "RETRO", "WINDOWS"))
+        q_plat_tag = "Switch 2" if p_up == "SWITCH2" else ("" if p_up in ("", "ALL", "RETRO") else platform.strip())
+        search_query = f"{clean_query} {q_plat_tag}".strip()
         search_url = self._build_url({
             "t": "search",
             "q": search_query,
@@ -103,6 +138,15 @@ class TorznabSearchProvider(BaseSearchProvider):
                                 continue
                             try:
                                 title = str(item.get("title") or "Unknown Title").strip()
+                                raw_cat = item.get("category")
+                                cat_vals = [str(c) for c in raw_cat] if isinstance(raw_cat, list) else ([str(raw_cat)] if raw_cat is not None else [])
+                                cat_conflict, cat_match = _cats_conflict_and_match(cat_vals, platform)
+                                if cat_conflict:
+                                    continue
+                                if _platform_conflicts(title, platform, query_title=query):
+                                    continue
+                                if is_specific_console and not cat_match and not _has_positive_platform_evidence(title, platform):
+                                    continue
                                 matched, m_score = title_matches_game(query, title, platform=platform, strict=True)
                                 if not matched:
                                     continue
@@ -146,6 +190,20 @@ class TorznabSearchProvider(BaseSearchProvider):
                         for item in channel.findall("item"):
                             title_elem = item.find("title")
                             title = title_elem.text if title_elem is not None and title_elem.text else "Unknown"
+                            cat_vals: List[str] = []
+                            for cat_el in item.findall("category"):
+                                if cat_el.text:
+                                    cat_vals.append(cat_el.text.strip())
+                            for attr in item.findall("{http://torznab.com/schemas/2015/feed}attr"):
+                                if attr.get("name") == "category" and attr.get("value"):
+                                    cat_vals.append(str(attr.get("value")).strip())
+                            cat_conflict, cat_match = _cats_conflict_and_match(cat_vals, platform)
+                            if cat_conflict:
+                                continue
+                            if _platform_conflicts(title, platform, query_title=query):
+                                continue
+                            if is_specific_console and not cat_match and not _has_positive_platform_evidence(title, platform):
+                                continue
                             matched, m_score = title_matches_game(query, title, platform=platform, strict=True)
                             if not matched:
                                 continue

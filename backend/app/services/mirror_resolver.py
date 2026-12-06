@@ -796,67 +796,271 @@ def title_matches_game(
     return (True, score)
 
 
+_URL_HOST_RE = re.compile(r"https?://[^/\s]+", re.IGNORECASE)
+
+
+def _strip_url_host(text: str) -> str:
+    """Strips URL scheme+hostnames so host domain branding (e.g. downloadgameps3 hosting PS4/PS5) does not trigger false platform conflicts while keeping URL paths/queries intact."""
+    return _URL_HOST_RE.sub(" ", text or "")
+
+
+_EXTENSION_ALLOWED_PLATFORMS: Dict[str, set] = {
+    "nsp": {"SWITCH", "SWITCH2"},
+    "xci": {"SWITCH", "SWITCH2"},
+    "nsz": {"SWITCH", "SWITCH2"},
+    "xcz": {"SWITCH", "SWITCH2"},
+    "pkg": {"PS3", "PS4", "PS5", "PSVITA", "PSP"},
+    "cia": {"3DS"},
+    "3ds": {"3DS"},
+    "cci": {"3DS"},
+    "nds": {"NDS"},
+    "dsi": {"NDS"},
+    "vpk": {"PSVITA"},
+    "wux": {"WIIU"},
+    "wud": {"WIIU"},
+    "wua": {"WIIU"},
+    "rpx": {"WIIU"},
+    "rvz": {"WII", "GAMECUBE"},
+    "wbfs": {"WII"},
+    "wad": {"WII", "WIIU"},
+    "gcm": {"GAMECUBE"},
+    "gcz": {"GAMECUBE", "WII"},
+    "ciso": {"GAMECUBE", "WII"},
+    "gba": {"GBA"},
+    "gbc": {"GBC"},
+    "gb": {"GB"},
+    "nes": {"NES"},
+    "fds": {"FDS", "NES"},
+    "sfc": {"SNES"},
+    "smc": {"SNES"},
+    "z64": {"N64"},
+    "n64": {"N64"},
+    "v64": {"N64"},
+    "md": {"GENESIS"},
+    "gen": {"GENESIS"},
+    "smd": {"GENESIS"},
+    "sms": {"MASTERSYSTEM"},
+    "gg": {"GAMEGEAR"},
+    "pce": {"TG16", "TGCD"},
+    "a26": {"ATARI2600"},
+    "a52": {"ATARI5200"},
+    "a78": {"ATARI7800"},
+    "gdi": {"DREAMCAST"},
+    "cdi": {"DREAMCAST"},
+    "xbe": {"XBOX"},
+    "xex": {"XBOX360"},
+    "god": {"XBOX360"},
+    "exe": {"WINDOWS"},
+    "msi": {"WINDOWS"},
+    "dmg": {"MACOS"},
+    "apk": {"ANDROID"},
+    "xapk": {"ANDROID"},
+    "obb": {"ANDROID"},
+    "ipa": {"IOS"},
+    "appimage": {"LINUX"},
+    "deb": {"LINUX"},
+    "rpm": {"LINUX"},
+}
+
+_EXT_TOKEN_RE = re.compile(
+    r"(?<!discord)(?<!readme)\.("
+    + "|".join(sorted(_EXTENSION_ALLOWED_PLATFORMS.keys(), key=len, reverse=True))
+    + r")(?=$|[\s\?\#\]\)\"'&/,])",
+    re.IGNORECASE,
+)
+
+
+def _extension_conflicts_platform(text: str, platform: Optional[str]) -> bool:
+    """Returns True if candidate text/path references a platform-exclusive ROM/binary extension incompatible with platform."""
+    plat_up = (platform or "").strip().upper()
+    if not plat_up or plat_up in ("ALL", "RETRO"):
+        return False
+    stripped = _strip_url_host(text or "")
+    for m in _EXT_TOKEN_RE.finditer(stripped):
+        ext = m.group(1).lower()
+        allowed = _EXTENSION_ALLOWED_PLATFORMS.get(ext)
+        if allowed and plat_up not in allowed:
+            return True
+    return False
+
+
 _PLATFORM_CONFLICT_PATTERNS: List[Tuple[str, re.Pattern]] = [
-    ("PS5", re.compile(r"\bps5\b|\bplaystation\s*5\b", re.I)),
-    ("PS4", re.compile(r"\bps4\b|\bplaystation\s*4\b", re.I)),
-    ("PS3", re.compile(r"\bps3\b|\bplaystation\s*3\b", re.I)),
-    ("PS2", re.compile(r"\bps2\b|\bplaystation\s*2\b", re.I)),
-    ("PS1", re.compile(r"\bps1\b|\bpsx\b|\bplaystation\s*1\b", re.I)),
-    ("PSP", re.compile(r"[\[\(]\s*psp\s*[\]\)]|\bpsp\b", re.I)),
-    ("PSVITA", re.compile(r"\bpsvita\b|\bps\s*vita\b", re.I)),
-    ("SWITCH2", re.compile(r"\bswitch\s*2\b|\bswitch2\b", re.I)),
-    ("SWITCH", re.compile(r"\bnintendo\s+switch\b(?!\s*2)|\bnsw\b|[\[\(]\s*switch\s*[\]\)]|\.(?:nsp|xci|nsz)\b", re.I)),
-    ("3DS", re.compile(r"\bnintendo\s+3ds\b|[\[\(]\s*3ds\s*[\]\)]|\b3ds\b", re.I)),
-    ("NDS", re.compile(r"\bnintendo\s+ds\b|[\[\(]\s*nds\s*[\]\)]", re.I)),
-    ("WIIU", re.compile(r"\bwii\s*u\b|\bwiiu\b", re.I)),
-    ("GAMECUBE", re.compile(r"\bgamecube\b|[\[\(]\s*gcn\s*[\]\)]", re.I)),
-    ("XBOX360", re.compile(r"\bxbox\s*360\b|\bxbox360\b", re.I)),
-    ("XBOXONE", re.compile(r"\bxbox\s*one\b", re.I)),
-    ("XBOXSERIESX", re.compile(r"\bxbox\s*series\b", re.I)),
+    ("PS5", re.compile(r"\bps5\b|\bplaystation[\s_-]*5\b|(?<![a-z0-9])ppsa\d{5}(?![a-z0-9])", re.I)),
+    ("PS4", re.compile(r"\bps4\b|\bplaystation[\s_-]*4\b|(?<![a-z0-9])cusa\d{5}(?![a-z0-9])", re.I)),
+    ("PS3", re.compile(r"\bps3\b|\bplaystation[\s_-]*3\b|(?<![a-z0-9])(?:blus|bles|bcus|bces|npub|npeb)\d{5}(?![a-z0-9])", re.I)),
+    ("PS2", re.compile(r"\bps2\b|\bplaystation[\s_-]*2\b|(?<![a-z0-9])(?:slus|sles|slps|slpm|scus|sces)\d{5}(?![a-z0-9])", re.I)),
+    ("PS1", re.compile(r"\bps1\b|\bpsx\b|\bplaystation[\s_-]*(?:1|one)\b|/playstation/(?!\d)", re.I)),
+    ("PSP", re.compile(r"[\[\(]\s*psp\s*[\]\)]|\bpsp\b|\bplaystation[\s_-]*portable\b", re.I)),
+    ("PSVITA", re.compile(r"\bpsvita\b|\bps[\s_-]*vita\b|\bplaystation[\s_-]*vita\b|(?<![a-z0-9])(?:pcse|pcsb|pcsa|pcsg)\d{5}(?![a-z0-9])", re.I)),
+    ("SWITCH2", re.compile(r"\bnintendo[\s_-]*switch[\s_-]*2\b|\bswitch[\s_-]*2\b|\bswitch2\b|\bnsw[\s_-]*2\b|\bnsw2\b|(?<![a-f0-9])0400[0-9a-f]{12}(?![a-f0-9])", re.I)),
+    ("SWITCH", re.compile(r"\bnintendo[\s_-]+switch\b(?![\s_-]*2)|\bnsw\b(?![\s_-]*2)|[\[\(]\s*switch\s*[\]\)]|/(?:nintendo-?)?switch/(?!2\b)", re.I)),
+    ("3DS", re.compile(r"\bnintendo[\s_-]+3ds\b|[\[\(]\s*3ds\s*[\]\)]|\b3ds\b", re.I)),
+    ("NDS", re.compile(r"\bnintendo[\s_-]+ds\b|[\[\(]\s*nds\s*[\]\)]|\bnds\b", re.I)),
+    ("WIIU", re.compile(r"\bwii[\s_-]*u\b|\bwiiu\b", re.I)),
+    ("WII", re.compile(r"\bnintendo[\s_-]+wii\b(?![\s_-]*u)|[\[\(]\s*wii\s*[\]\)]|/nintendo-wii/|/wii/", re.I)),
+    ("GAMECUBE", re.compile(r"\bgame[\s_-]*cube\b|[\[\(]\s*gcn\s*[\]\)]|/gc/", re.I)),
+    ("N64", re.compile(r"\bnintendo[\s_-]*64\b|\bn64\b", re.I)),
+    ("SNES", re.compile(r"\bsuper[\s_-]+nintendo\b|\bsuper[\s_-]+famicom\b|\bsnes\b", re.I)),
+    ("NES", re.compile(r"\bnintendo[\s_-]+entertainment[\s_-]+system\b|[\[\(]\s*nes\s*[\]\)]|/nes/", re.I)),
+    ("GBA", re.compile(r"\bgame[\s_-]*boy[\s_-]*advance\b|\bgba\b", re.I)),
+    ("GBC", re.compile(r"\bgame[\s_-]*boy[\s_-]*color\b|\bgbc\b", re.I)),
+    ("GB", re.compile(r"\bgame[\s_-]*boy\b(?![\s_-]*(?:advance|color))|[\[\(]\s*gb\s*[\]\)]|/game-boy/|/gb/", re.I)),
+    ("XBOXSERIESX", re.compile(r"\bxbox[\s_-]*series\b|\bxsx\b|\bxss\b", re.I)),
+    ("XBOXONE", re.compile(r"\bxbox[\s_-]*one\b|\bxbone\b", re.I)),
+    ("XBOX360", re.compile(r"\bxbox[\s_-]*360\b|\bxbox360\b|\bx360\b", re.I)),
+    ("XBOX", re.compile(r"[\[\(]\s*xbox\s*[\]\)]|\boriginal[\s_-]+xbox\b|/xbox/", re.I)),
+    ("GENESIS", re.compile(r"\bsega[\s_-]+genesis\b|\bmega[\s_-]*drive\b|[\[\(]\s*genesis\s*[\]\)]|/genesis/", re.I)),
+    ("SEGACD", re.compile(r"\bsega[\s_-]*cd\b|\bmega[\s_-]*cd\b", re.I)),
+    ("SEGA32X", re.compile(r"\bsega[\s_-]*32x\b|[\[\(]\s*32x\s*[\]\)]", re.I)),
+    ("SATURN", re.compile(r"\bsega[\s_-]+saturn\b|[\[\(]\s*saturn\s*[\]\)]|/saturn/", re.I)),
     ("DREAMCAST", re.compile(r"\bdreamcast\b", re.I)),
-    ("WINDOWS", re.compile(r"[\[\(]\s*(?:pc|windows|win64|win32)\s*[\]\)]|\.(?:exe|msi)\b|(?:^|[\s\.\-_\[\(])(?:gog|fitgirl|dodi|elamigos|codex|rune|tenoke|skidrow|plaza|empress|steamrip|win64|win32|pc[\s._-]repack|pc[\s._-]version)(?:$|[\s\.\-_\]\)])", re.I)),
-    ("MACOS", re.compile(r"[\[\(]\s*(?:mac|macos|osx)\s*[\]\)]|\.dmg\b", re.I)),
+    ("MASTERSYSTEM", re.compile(r"\bmaster[\s_-]+system\b|[\[\(]\s*sms\s*[\]\)]", re.I)),
+    ("GAMEGEAR", re.compile(r"\bgame[\s_-]+gear\b", re.I)),
+    ("ARCADE", re.compile(r"[\[\(]\s*(?:arcade|mame|fbneo|fba)\s*[\]\)]|\bmame\b|/mame/|/arcade/", re.I)),
+    ("NEOGEO", re.compile(r"\bneo[\s_-]*geo\b", re.I)),
+    ("TG16", re.compile(r"\bturbografx\b|\bpc[\s_-]+engine\b|\btg16\b", re.I)),
+    ("ATARI2600", re.compile(r"\batari[\s_-]*2600\b", re.I)),
+    ("ATARI5200", re.compile(r"\batari[\s_-]*5200\b", re.I)),
+    ("ATARI7800", re.compile(r"\batari[\s_-]*7800\b", re.I)),
+    ("C64", re.compile(r"\bcommodore[\s_-]*64\b|[\[\(]\s*c64\s*[\]\)]", re.I)),
+    ("AMIGA", re.compile(r"\bcommodore[\s_-]*amiga\b|[\[\(]\s*amiga\s*[\]\)]|/amiga/", re.I)),
+    ("ANDROID", re.compile(r"[\[\(]\s*android\s*[\]\)]|\bandroid[\s_-]+apk\b", re.I)),
+    ("IOS", re.compile(r"[\[\(]\s*ios\s*[\]\)]|\biphone[\s_-]+ipa\b", re.I)),
+    ("LINUX", re.compile(r"[\[\(]\s*linux\s*[\]\)]", re.I)),
+    ("WINDOWS", re.compile(r"[\[\(]\s*(?:pc|windows|win64|win32)\s*[\]\)]|(?:^|[\s\.\-_\[\(])(?:gog|fitgirl|dodi|elamigos|codex|rune|tenoke|skidrow|plaza|empress|steamrip|win64|win32|pc[\s._-]repack|pc[\s._-]version|pc[\s._-]game)(?:$|[\s\.\-_\]\)])", re.I)),
+    ("MACOS", re.compile(r"[\[\(]\s*(?:mac|macos|osx)\s*[\]\)]|\bmac[\s_-]*os\b", re.I)),
 ]
 
+# Strict 1:1 platform isolation: never silently cross-fill Switch <-> Switch2, PS4 -> PS5, NDS -> 3DS, GC -> Wii, Xbox360 -> XSX
 _COMPATIBLE_PLATFORMS: Dict[str, set] = {
-    "SWITCH2": {"SWITCH2", "SWITCH"},
-    "SWITCH": {"SWITCH", "SWITCH2"},
-    "PS5": {"PS5", "PS4"},
+    "SWITCH2": {"SWITCH2"},
+    "SWITCH": {"SWITCH"},
+    "PS5": {"PS5"},
     "PS4": {"PS4"},
     "PS3": {"PS3"},
     "PS2": {"PS2"},
     "PS1": {"PS1"},
     "PSP": {"PSP"},
     "PSVITA": {"PSVITA"},
-    "3DS": {"3DS", "NDS"},
+    "3DS": {"3DS"},
     "NDS": {"NDS"},
     "WIIU": {"WIIU"},
-    "WII": {"WII", "GAMECUBE"},
+    "WII": {"WII"},
     "GAMECUBE": {"GAMECUBE"},
-    "XBOXSERIESX": {"XBOXSERIESX", "XBOXONE", "XBOX360"},
+    "XBOXSERIESX": {"XBOXSERIESX"},
     "XBOXONE": {"XBOXONE"},
     "XBOX360": {"XBOX360"},
+    "XBOX": {"XBOX"},
     "WINDOWS": {"WINDOWS"},
     "MACOS": {"MACOS"},
 }
 
+_POSITIVE_PLATFORM_PATTERNS: Dict[str, re.Pattern] = {
+    "SWITCH2": re.compile(r"\bnintendo[\s_-]*switch[\s_-]*2\b|\bswitch[\s_-]*2\b|\bswitch2\b|\bnsw[\s_-]*2\b|\bnsw2\b|(?<![a-f0-9])0400[0-9a-f]{12}(?![a-f0-9])", re.I),
+    "SWITCH": re.compile(r"\bnintendo[\s_-]*switch\b(?![\s_-]*2)|\bswitch\b(?![\s_-]*2)|\bnsw\b(?![\s_-]*2)|\.(?:nsp|xci|nsz|xcz)(?![a-z0-9])|(?<![a-f0-9])0100[0-9a-f]{12}(?![a-f0-9])", re.I),
+    "PS5": re.compile(r"\bps5\b|\bplaystation[\s_-]*5\b|(?<![a-z0-9])ppsa\d{5}(?![a-z0-9])|\.pkg(?![a-z0-9])", re.I),
+    "PS4": re.compile(r"\bps4\b|\bplaystation[\s_-]*4\b|(?<![a-z0-9])cusa\d{5}(?![a-z0-9])|\.pkg(?![a-z0-9])", re.I),
+    "PS3": re.compile(r"\bps3\b|\bplaystation[\s_-]*3\b|(?<![a-z0-9])(?:blus|bles|bcus|bces|npub|npeb)\d{5}(?![a-z0-9])|\.pkg(?![a-z0-9])", re.I),
+    "PS2": re.compile(r"\bps2\b|\bplaystation[\s_-]*2\b|(?<![a-z0-9])(?:slus|sles|slps|slpm|scus|sces)\d{5}(?![a-z0-9])", re.I),
+    "PS1": re.compile(r"\bps1\b|\bpsx\b|\bplaystation[\s_-]*(?:1|one)\b|/playstation(?:-1)?/", re.I),
+    "PSP": re.compile(r"\bpsp\b|\bplaystation[\s_-]*portable\b|\.(?:cso|pbp)(?![a-z0-9])", re.I),
+    "PSVITA": re.compile(r"\bpsvita\b|\bps[\s_-]*vita\b|\bplaystation[\s_-]*vita\b|\bvita\b|(?<![a-z0-9])(?:pcse|pcsb|pcsa|pcsg)\d{5}(?![a-z0-9])|\.(?:vpk|pkg)(?![a-z0-9])", re.I),
+    "3DS": re.compile(r"\b3ds\b|\bnintendo[\s_-]*3ds\b|\.(?:3ds|cia|cci)(?![a-z0-9])", re.I),
+    "NDS": re.compile(r"\bnds\b|\bnintendo[\s_-]*ds\b|\.(?:nds|dsi)(?![a-z0-9])", re.I),
+    "WIIU": re.compile(r"\bwii[\s_-]*u\b|\bwiiu\b|\.(?:wux|wud|wua|rpx)(?![a-z0-9])", re.I),
+    "WII": re.compile(r"\bwii\b(?![\s_-]*u)|\bnintendo[\s_-]*wii\b(?![\s_-]*u)|\.(?:rvz|wbfs|wad)(?![a-z0-9])", re.I),
+    "GAMECUBE": re.compile(r"\bgame[\s_-]*cube\b|\bgcn\b|/gc/|\.(?:gcm|gcz|rvz|ciso)(?![a-z0-9])", re.I),
+    "N64": re.compile(r"\bn64\b|\bnintendo[\s_-]*64\b|\.(?:z64|n64|v64)(?![a-z0-9])", re.I),
+    "SNES": re.compile(r"\bsnes\b|\bsuper[\s_-]*nintendo\b|\bsuper[\s_-]*famicom\b|\.(?:sfc|smc)(?![a-z0-9])", re.I),
+    "NES": re.compile(r"\bnes\b|\bnintendo[\s_-]*entertainment[\s_-]*system\b|\bfamicom\b|\.(?:nes|fds)(?![a-z0-9])", re.I),
+    "FDS": re.compile(r"\bfds\b|\bfamicom[\s_-]*disk\b|\.fds(?![a-z0-9])", re.I),
+    "GBA": re.compile(r"\bgba\b|\bgame[\s_-]*boy[\s_-]*advance\b|\.gba(?![a-z0-9])", re.I),
+    "GBC": re.compile(r"\bgbc\b|\bgame[\s_-]*boy[\s_-]*color\b|\.gbc(?![a-z0-9])", re.I),
+    "GB": re.compile(r"\bgb\b|\bgame[\s_-]*boy\b(?![\s_-]*(?:advance|color))|\.gb(?![a-z0-9])", re.I),
+    "XBOXSERIESX": re.compile(r"\bxbox[\s_-]*series\b|\bxsx\b|\bxss\b", re.I),
+    "XBOXONE": re.compile(r"\bxbox[\s_-]*one\b|\bxbone\b", re.I),
+    "XBOX360": re.compile(r"\bxbox[\s_-]*360\b|\bxbox360\b|\bx360\b|\.(?:xex|god)(?![a-z0-9])", re.I),
+    "XBOX": re.compile(r"\bxbox\b(?![\s_-]*(?:360|one|series))|\.xbe(?![a-z0-9])", re.I),
+    "GENESIS": re.compile(r"\bgenesis\b|\bmega[\s_-]*drive\b|\bmegadrive\b|\.(?:md|gen|smd)(?![a-z0-9])", re.I),
+    "SEGACD": re.compile(r"\bsega[\s_-]*cd\b|\bmega[\s_-]*cd\b", re.I),
+    "SEGA32X": re.compile(r"\b32x\b|\bsega[\s_-]*32x\b", re.I),
+    "SATURN": re.compile(r"\bsaturn\b", re.I),
+    "DREAMCAST": re.compile(r"\bdreamcast\b|\.(?:gdi|cdi)(?![a-z0-9])", re.I),
+    "MASTERSYSTEM": re.compile(r"\bmaster[\s_-]*system\b|\bsms\b|\.sms(?![a-z0-9])", re.I),
+    "GAMEGEAR": re.compile(r"\bgame[\s_-]*gear\b|\.gg(?![a-z0-9])", re.I),
+    "ARCADE": re.compile(r"\barcade\b|\bmame\b|\bfbneo\b|\bfba\b", re.I),
+    "NEOGEO": re.compile(r"\bneo[\s_-]*geo\b|\bneogeo\b", re.I),
+    "TG16": re.compile(r"\bturbografx\b|\bpc[\s_-]*engine\b|\btg16\b|\.pce(?![a-z0-9])", re.I),
+    "ATARI2600": re.compile(r"\batari[\s_-]*2600\b|\.a26(?![a-z0-9])", re.I),
+    "ATARI5200": re.compile(r"\batari[\s_-]*5200\b|\.a52(?![a-z0-9])", re.I),
+    "ATARI7800": re.compile(r"\batari[\s_-]*7800\b|\.a78(?![a-z0-9])", re.I),
+    "C64": re.compile(r"\bc64\b|\bcommodore[\s_-]*64\b", re.I),
+    "AMIGA": re.compile(r"\bamiga\b", re.I),
+    "WINDOWS": re.compile(r"\b(?:pc|windows|win64|win32|gog|fitgirl|dodi|elamigos|codex|rune|tenoke|skidrow|plaza|empress|steamrip)\b|\.(?:exe|msi)(?![a-z0-9])", re.I),
+    "MACOS": re.compile(r"\b(?:mac|macos|osx|macintosh)\b|\.dmg(?![a-z0-9])", re.I),
+    "ANDROID": re.compile(r"\bandroid\b|\.(?:apk|xapk|obb)(?![a-z0-9])", re.I),
+    "IOS": re.compile(r"\bios\b|\biphone\b|\.ipa(?![a-z0-9])", re.I),
+    "LINUX": re.compile(r"\blinux\b|\.(?:appimage|deb|rpm)(?![a-z0-9])", re.I),
+}
+
 
 def _platform_conflicts(candidate_text: str, platform: Optional[str], query_title: str = "") -> bool:
-    """Rejects candidates explicitly tagged for an incompatible console (e.g. [PS4] when Switch is selected)."""
+    """Rejects candidates explicitly tagged for an incompatible console or incompatible ROM file extension."""
     plat_up = (platform or "").strip().upper()
     if not plat_up or plat_up in ("ALL", "RETRO"):
         return False
+    stripped = _strip_url_host(candidate_text or "")
+    if _extension_conflicts_platform(stripped, plat_up):
+        return True
     allowed = _COMPATIBLE_PLATFORMS.get(plat_up, {plat_up})
-    text_low = _fold_ascii(candidate_text or "").lower()
+    text_low = _fold_ascii(stripped).lower()
     q_low = _fold_ascii(query_title or "").lower()
     for tag_plat, pat in _PLATFORM_CONFLICT_PATTERNS:
         if tag_plat in allowed:
             continue
-        if tag_plat.lower() in q_low:
+        if q_low and pat.search(q_low):
             continue
         if pat.search(text_low):
             return True
     return False
+
+
+def _has_positive_platform_evidence(candidate_text: str, platform: Optional[str]) -> bool:
+    """
+    Returns True if candidate_text carries positive platform evidence (name/alias/path/TitleID/exclusive extension)
+    matching the requested platform. Used to stop untagged multi-platform releases (e.g. PC torrents) from leaking into consoles.
+    """
+    plat_up = (platform or "").strip().upper()
+    if not plat_up or plat_up in ("ALL", "RETRO"):
+        return True
+    stripped = _fold_ascii(_strip_url_host(candidate_text or "")).lower()
+    if not stripped:
+        return False
+    pat = _POSITIVE_PLATFORM_PATTERNS.get(plat_up)
+    if pat:
+        return bool(pat.search(stripped))
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(plat_up.lower())}(?![a-z0-9])", stripped))
+
+
+def _url_matches_slug(url: str, slug: str) -> bool:
+    """Matches a platform URL slug on strict path-segment boundaries (prevents 'playstation' matching '/playstation-4/')."""
+    s_low = (slug or "").strip().lower()
+    if not s_low:
+        return False
+    path_low = (urllib.parse.urlparse(url or "").path or (url or "")).lower()
+    return bool(re.search(rf"(?<![a-z0-9-]){re.escape(s_low)}(?![a-z0-9-])", path_low))
+
+
+def _text_matches_keyword(text: str, keyword: str, platform: Optional[str] = None) -> bool:
+    """Matches a platform keyword on word boundaries without leaking 'switch' into 'switch 2'."""
+    kw_low = (keyword or "").strip().lower()
+    if not kw_low:
+        return False
+    txt_low = (text or "").lower()
+    p_up = (platform or "").strip().upper()
+    if p_up == "SWITCH" and kw_low in ("switch", "nintendo switch", "nsw"):
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw_low)}(?![a-z0-9])(?![\s_-]*2\b)", txt_low))
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw_low)}(?![a-z0-9])", txt_low))
 
 
 def _extract_part_number(context_txt: str, href: str = "") -> Optional[int]:
@@ -939,14 +1143,19 @@ def _classify_release_stream(anchor_text: str, href: str, platform: str, is_pkg:
 
     if plat_up == "3DS":
         ext = ".3ds" if ".3ds" in combined or "decrypted" in combined else ".cia"
+    elif plat_up == "NDS":
+        ext = ".nds"
     elif plat_up == "PSVITA":
         ext = ".vpk"
-    elif ".xci" in combined or "xci" in (anchor_text or "").lower():
-        ext = ".xci"
-    elif ".nsz" in combined or "nsz" in (anchor_text or "").lower():
-        ext = ".nsz"
+    elif plat_up in ("SWITCH", "SWITCH2"):
+        if ".xci" in combined or "xci" in (anchor_text or "").lower():
+            ext = ".xci"
+        elif ".nsz" in combined or "nsz" in (anchor_text or "").lower():
+            ext = ".nsz"
+        else:
+            ext = ".nsp"
     else:
-        ext = ".nsp"
+        ext = ".zip"
 
     fmt_label = ext.lstrip(".").upper()
     if "dlc" in combined or "addon" in combined or "add-on" in combined:
@@ -1288,6 +1497,12 @@ class MirrorResolver:
         ]
         platform_keywords = cfg.get("platform_keywords") or {}
         p_keywords = _lookup_ci(platform_keywords, platform)
+        plat_up = (platform or "").strip().upper()
+        # Override legacy Switch2->Switch keyword copy so Switch 2 requires explicit Switch 2 indicators
+        if plat_up == "SWITCH2" and isinstance(p_keywords, list) and "switch" in [str(k).lower() for k in p_keywords] and "switch2" not in [str(k).lower() for k in p_keywords] and "switch 2" not in [str(k).lower() for k in p_keywords]:
+            p_keywords = ["switch 2", "switch2", "nsw2"]
+        source_plats = [str(p).strip().upper() for p in (source.get("platforms") or []) if str(p).strip()]
+        is_multi_platform = (not source_plats) or ("ALL" in source_plats) or ("ALL SYSTEMS" in source_plats) or (len(set(source_plats)) > 1)
         title_clean_regex = cfg.get("title_clean_regex")
         subpage_link_regex = str(cfg.get("subpage_link_regex") or "")
         is_pkg = str(cfg.get("file_kind") or "").lower() == "pkg"
@@ -1326,9 +1541,14 @@ class MirrorResolver:
                         if any(bad.lower() in low_text for bad in exclude_keywords):
                             continue
 
-                        low_combo = f"{low_text} {low_href}"
+                        parent = a.find_parent(["article", "li", "tr"])
+                        card_txt = parent.get_text(" ", strip=True)[:300] if parent else text
+                        if _platform_conflicts(f"{text} {abs_href}", platform, query_title=query):
+                            continue
+
+                        low_combo = f"{low_text} {card_txt.lower()} {_strip_url_host(low_href).lower()}"
                         if p_keywords and isinstance(p_keywords, list):
-                            if not any(str(kw).lower() in low_combo for kw in p_keywords):
+                            if not any(_text_matches_keyword(low_combo, str(kw), platform=platform) for kw in p_keywords):
                                 continue
 
                         clean_title = text
@@ -1379,10 +1599,14 @@ class MirrorResolver:
                 post_candidates = [(href, ttl, sc) for sc, _, href, ttl in scored_candidates[:max_posts]]
 
                 for post_url, post_title, post_score in post_candidates:
-                    inferred_plat = platform or "Switch"
+                    inferred_plat = platform or "Retro"
                     if not platform:
                         low_t = post_title.lower()
-                        if "ps5" in low_t or "playstation 5" in low_t:
+                        if "switch 2" in low_t or "switch2" in low_t:
+                            inferred_plat = "Switch2"
+                        elif "switch" in low_t or "nsw" in low_t:
+                            inferred_plat = "Switch"
+                        elif "ps5" in low_t or "playstation 5" in low_t:
                             inferred_plat = "PS5"
                         elif "macos" in low_t or "mac os" in low_t:
                             inferred_plat = "macOS"
@@ -1398,13 +1622,22 @@ class MirrorResolver:
                             inferred_plat = "PS3"
 
                     hoster_hits: List[Dict[str, Any]] = []
+                    post_meta_text = f"{_strip_url_host(post_url)} {post_title}"
                     try:
                         p_resp = await client.get(post_url, timeout=7.0)
                         if p_resp.status_code == 200:
                             p_soup = BeautifulSoup(p_resp.text, "html.parser")
                             h1_el = p_soup.find("h1")
+                            h1_raw_txt = h1_el.get_text(" ", strip=True) if h1_el else ""
+                            title_el = p_soup.find("title")
+                            doc_title_txt = title_el.get_text(" ", strip=True) if title_el else ""
+                            cat_els = p_soup.select("a[rel*='category'], a[rel*='tag'], .cat-links, .breadcrumbs, .breadcrumb, .posted_in")
+                            cat_txt = " ".join(c.get_text(" ", strip=True) for c in cat_els)[:400]
+                            post_meta_text = f"{_strip_url_host(post_url)} {post_title} {doc_title_txt} {h1_raw_txt} {cat_txt}".strip()
+                            if _platform_conflicts(post_meta_text, platform, query_title=query):
+                                continue
                             if h1_el:
-                                h1_txt = h1_el.get_text(" ", strip=True)
+                                h1_txt = h1_raw_txt
                                 if title_clean_regex:
                                     h1_txt = re.sub(str(title_clean_regex), "", h1_txt, flags=re.IGNORECASE).strip()
                                     h1_txt = re.sub(r"\s+", " ", h1_txt).strip(" -:") or h1_txt
@@ -1528,6 +1761,14 @@ class MirrorResolver:
                     except Exception as pe:
                         print(f"[{source['name']} post parse error]: {pe}")
 
+                    if is_multi_platform and plat_up and plat_up not in ("ALL", "RETRO"):
+                        hit_meta = " ".join(
+                            f"{h.get('filename', '')} {h.get('title', '')} {_strip_url_host(str(h.get('direct_url') or ''))}"
+                            for h in hoster_hits
+                        )
+                        if not _has_positive_platform_evidence(f"{post_meta_text} {hit_meta}", platform):
+                            continue
+
                     for h in hoster_hits:
                         h["match_score"] = post_score
 
@@ -1538,9 +1779,10 @@ class MirrorResolver:
                         ext = default_ext or (
                             ".pkg" if is_pkg or ip_up in ("PS3", "PS4", "PS5")
                             else (".cia" if ip_up == "3DS"
+                            else (".nds" if ip_up == "NDS"
                             else (".vpk" if ip_up == "PSVITA"
-                            else (".zip" if ip_up == "WINDOWS"
-                            else (".dmg" if ip_up == "MACOS" else ".nsp"))))
+                            else (".dmg" if ip_up == "MACOS"
+                            else (".nsp" if ip_up in ("SWITCH", "SWITCH2") else ".zip")))))
                         )
                         results.append({
                             "title": post_title,
@@ -1588,8 +1830,9 @@ class MirrorResolver:
         ajax_action = str(cfg.get("ajax_action") or "k_get_download")
         platform_slugs = cfg.get("platform_slugs") or {}
         target_slugs = _lookup_ci(platform_slugs, platform)
-        if not target_slugs and platform and platform.strip().upper() == "SWITCH2":
-            target_slugs = _lookup_ci(platform_slugs, "Switch")
+        plat_up = (platform or "").strip().upper()
+        if platform_slugs and plat_up and plat_up not in ("ALL", "RETRO") and not target_slugs:
+            return results
         if isinstance(target_slugs, str):
             target_slugs = [target_slugs]
         cdn_domains = [str(d).lower() for d in (cfg.get("cdn_domains") or [])]
@@ -1615,7 +1858,9 @@ class MirrorResolver:
                     if item_path_contains not in href:
                         continue
                     if href not in seen_pages and text and not text.lower().startswith("roms"):
-                        if target_slugs and not any(str(slug).lower() in href.lower() for slug in target_slugs):
+                        if target_slugs and not any(_url_matches_slug(href, str(slug)) for slug in target_slugs):
+                            continue
+                        if _platform_conflicts(f"{text} {href}", platform, query_title=query):
                             continue
                         slug_part = href.split("/")[-1].replace(".html", "").replace("-", " ")
                         matched, m_score = title_matches_game(
@@ -1718,6 +1963,8 @@ class MirrorResolver:
                                         if any(str(file_name).lower().endswith(e) for e in (".zip", ".7z", ".rar", ".nsp", ".pkg", ".chd", ".iso", ".rvz", ".xci", ".dmg", ".exe"))
                                         else f"{file_name}{ext}"
                                     )
+                                    if _platform_conflicts(f"{file_name} {clean_fname} {stream_link}", platform, query_title=query):
+                                        continue
                                     if strict:
                                         fn_ok, fn_score = title_matches_game(
                                             query,
@@ -1784,6 +2031,9 @@ class MirrorResolver:
         download_suffix = str(cfg.get("download_suffix") or "/download")
         platform_map = cfg.get("platform_map") or {}
         target_plat = _lookup_ci(platform_map, platform)
+        plat_up = (platform or "").strip().upper()
+        if platform_map and plat_up and plat_up not in ("ALL", "RETRO") and not target_plat:
+            return results
         cdn_regex = str(cfg.get("cdn_url_regex") or r'https?://[^\s"<>\r\n;]+\.(?:zip|7z|rar|chd|iso)(?:\?[^\s"<>\r\n;]*)?')
 
         try:
@@ -1805,6 +2055,8 @@ class MirrorResolver:
                         slug = parts[-1]
                         t = slug.replace("-", " ").title()
                         link_label = a.get_text(" ", strip=True) or t
+                        if _platform_conflicts(f"{t} {link_label} {href}", platform, query_title=query):
+                            continue
                         matched, m_score = title_matches_game(
                             query,
                             t,
@@ -1881,8 +2133,9 @@ class MirrorResolver:
         cfg = source.get("config") or {}
         platform_map = cfg.get("platform_map") or {}
         plat_slug = _lookup_ci(platform_map, platform) if platform else None
-        if not plat_slug and platform and platform.strip().upper() == "SWITCH2":
-            plat_slug = _lookup_ci(platform_map, "Switch")
+        plat_up = (platform or "").strip().upper()
+        if platform_map and plat_up and plat_up not in ("ALL", "RETRO") and not plat_slug:
+            return results
         if not plat_slug:
             plat_slug = str(cfg.get("default_platform_slug") or (platform or "3ds").lower())
 
@@ -1940,6 +2193,8 @@ class MirrorResolver:
                         final_a = t_soup.find("a", href=re.compile(cdn_url_regex))
                         if final_a:
                             direct_url = final_a["href"]
+                            if _platform_conflicts(f"{title} {game_href} {direct_url}", platform, query_title=query):
+                                continue
                             results.append({
                                 "title": title,
                                 "platform": platform or str(plat_slug).upper(),
@@ -1983,6 +2238,9 @@ class MirrorResolver:
         result_href_regex = str(cfg.get("result_href_regex") or "")
         exclude_text = [str(w).lower() for w in (cfg.get("exclude_keywords") or ["emulator", "roms", "page"])]
         default_ext = str(cfg.get("default_ext") or ".zip")
+        plat_up = (platform or "").strip().upper()
+        source_plats = [str(p).strip().upper() for p in (source.get("platforms") or []) if str(p).strip()]
+        is_multi_platform = (not source_plats) or ("ALL" in source_plats) or ("ALL SYSTEMS" in source_plats) or (len(set(source_plats)) > 1)
 
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
@@ -1999,10 +2257,17 @@ class MirrorResolver:
                         continue
                     href = a["href"].strip()
                     text = a.get_text(strip=True)
+                    parent_row = el if el.name != "a" else (a.find_parent(["tr", "li", "article"]) or el)
+                    row_text = parent_row.get_text(" ", strip=True)[:300]
                     if not text or not href or any(k in text.lower() for k in exclude_text):
                         continue
                     if result_href_regex and not re.search(result_href_regex, href, re.IGNORECASE):
                         continue
+                    if _platform_conflicts(f"{row_text} {href}", platform, query_title=query):
+                        continue
+                    if is_multi_platform and plat_up and plat_up not in ("ALL", "RETRO"):
+                        if not _has_positive_platform_evidence(f"{row_text} {href}", platform):
+                            continue
 
                     matched, m_score = title_matches_game(query, text, platform=platform, strict=strict)
                     if not matched:
@@ -2117,6 +2382,12 @@ class MirrorResolver:
                             continue
                         if re.search(r"fg-\d+\.bin$", fname_low):
                             continue
+                        combo_archive_txt = f"{doc_title} {ident} {fname}"
+                        if _platform_conflicts(combo_archive_txt, platform, query_title=query):
+                            continue
+                        if plat_clean and plat_clean.upper() not in ("ALL", "RETRO"):
+                            if not _has_positive_platform_evidence(combo_archive_txt, platform):
+                                continue
                         rom_files.append(f)
 
                     if not rom_files:
@@ -2345,7 +2616,8 @@ class MirrorResolver:
 
                 cand_title = str(item.get("title") or "").strip()
                 cand_filename = str(item.get("filename") or "").strip()
-                if _platform_conflicts(f"{cand_title} {cand_filename}", platform, query_title=query):
+                cand_meta = f"{cand_title} {cand_filename} {item.get('page_url') or ''} {d_url}"
+                if _platform_conflicts(cand_meta, platform, query_title=query):
                     continue
                 matched_ok, match_score = title_matches_game(
                     query,
@@ -2548,6 +2820,9 @@ class MirrorResolver:
                             leaf = raw_fn.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
                             clean_fn = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", leaf).strip(" .")
                             if clean_fn:
+                                if _platform_conflicts(clean_fn, platform, query_title=query):
+                                    dead_urls.add(s["direct_url"])
+                                    continue
                                 cur_fn = str(s.get("filename") or "")
                                 if not cur_fn or cur_fn == f"{query}.zip" or "." not in cur_fn:
                                     s["filename"] = clean_fn
@@ -2660,7 +2935,11 @@ def build_release_bundles(
             continue
         if not m.get("is_downloadable") or m.get("requires_realdebrid"):
             continue
-        if _platform_conflicts(f"{m.get('title', '')} {m.get('filename', '')}", platform, query_title=game_title):
+        if _platform_conflicts(
+            f"{m.get('title', '')} {m.get('filename', '')} {m.get('page_url') or ''} {m.get('direct_url') or ''}",
+            platform,
+            query_title=game_title,
+        ):
             continue
         ok, _ = title_matches_game(
             game_title,

@@ -25,6 +25,8 @@ from app import main as main_mod
 from app.main import API_SESSION_TOKEN, app
 from app.routers import games as games_router
 from app.routers.covers import _detect_verified_image
+from app.scrapers.providers.json_torrent_provider import JsonTorrentApiProvider
+from app.scrapers.providers.rss_torrent_provider import RssTorrentFeedProvider
 from app.scrapers.providers.stremio_addon_provider import StremioAddonProvider
 from app.scrapers.providers.torznab_provider import TorznabSearchProvider
 from app.services import cloud_storage_service as cloud_svc
@@ -37,9 +39,12 @@ from app.services.downloader import (
     extract_and_resolve_rom_files,
 )
 from app.services.mirror_resolver import (
+    _has_positive_platform_evidence,
     _infer_release_role,
     _platform_conflicts,
+    _url_matches_slug,
     build_release_bundles,
+    mirror_resolver,
 )
 from app.services.torrent_policy import check_torrent_download_allowed, normalize_torrent_mode
 from app.services.url_validation import ALLOWED_COVER_HOSTS, make_ssrf_redirect_hook, validate_url
@@ -771,6 +776,172 @@ class SecurityAndCoreTests(unittest.TestCase):
         self.assertEqual(recent_parsed[0]["platform_name"], "Sony Playstation 5")
         self.assertEqual(recent_parsed[0]["release_date"], "2026-11-28")
         self.assertTrue(recent_parsed[0]["overview"].startswith("Released 2026-11-28"))
+
+    def test_strict_platform_isolation_and_extension_validation(self):
+        # Strict cross-console conflict checks (no silent PS4->PS5, Switch<->Switch2, NDS->3DS, GC->Wii, X360->XSX)
+        self.assertTrue(_platform_conflicts("Elden Ring [PS4]", "PS5", "Elden Ring"))
+        self.assertTrue(_platform_conflicts("UP0001-CUSA12345_00-GAME.pkg", "PS5", "Some Game"))
+        self.assertTrue(_platform_conflicts("Mario Kart [Nintendo Switch]", "Switch2", "Mario Kart"))
+        self.assertTrue(_platform_conflicts("Donkey Kong Bananza [Switch 2]", "Switch", "Donkey Kong Bananza"))
+        self.assertTrue(_platform_conflicts("Pokemon Black [NDS]", "3DS", "Pokemon Black"))
+        self.assertTrue(_platform_conflicts("Mario Kart 7.cia", "NDS", "Mario Kart 7"))
+        self.assertTrue(_platform_conflicts("Super Mario Sunshine [GameCube]", "Wii", "Super Mario Sunshine"))
+        self.assertTrue(_platform_conflicts("Splatoon [Wii U]", "Wii", "Splatoon"))
+        self.assertTrue(_platform_conflicts("Halo Reach [Xbox 360]", "XboxSeriesX", "Halo Reach"))
+        self.assertTrue(_platform_conflicts("Halo Reach.xex", "Xbox", "Halo Reach"))
+
+        # Extension-to-platform enforcement
+        self.assertFalse(_platform_conflicts("Metroid Prime 4.nsp", "Switch2", "Metroid Prime 4"))
+        self.assertFalse(_platform_conflicts("Metroid Dread.nsp", "Switch", "Metroid Dread"))
+        self.assertTrue(_platform_conflicts("Metroid Dread.nsp", "PS4", "Metroid Dread"))
+        self.assertTrue(_platform_conflicts("Metroid Dread.nsp", "Windows", "Metroid Dread"))
+        self.assertTrue(_platform_conflicts("Bloodborne.pkg", "Switch", "Bloodborne"))
+        self.assertFalse(_platform_conflicts("Bloodborne [PS4].pkg", "PS4", "Bloodborne"))
+        self.assertTrue(_platform_conflicts("Super Metroid.gba", "SNES", "Super Metroid"))
+        self.assertTrue(_platform_conflicts("Super Mario World.sfc", "NES", "Super Mario World"))
+        self.assertTrue(_platform_conflicts("Hades-GOG.exe", "Switch", "Hades"))
+
+        # Hostname branding must NOT cause false conflicts, while path segments DO enforce console checks
+        self.assertFalse(_platform_conflicts("https://downloadgameps3.net/archives/12345", "PS4", "Bloodborne"))
+        self.assertTrue(_platform_conflicts("https://example.com/ps4/game-pkg/", "PS5", "Bloodborne"))
+
+        # Query-title exemption vs Switch 2 edition distinction
+        self.assertFalse(_platform_conflicts("Classic NES Series - The Legend of Zelda (U).gba", "GBA", "Classic NES Series - The Legend of Zelda"))
+        self.assertTrue(_platform_conflicts("The Legend of Zelda Tears of the Kingdom [Switch] [NSP]", "Switch2", "The Legend of Zelda: Tears of the Kingdom [Nintendo Switch 2 Edition]"))
+
+        # URL slug boundary matcher (no substring leaking between playstation/playstation-4, wii/wii-u, gb/gba, nes/snes)
+        self.assertFalse(_url_matches_slug("/roms/playstation-4/bloodborne", "playstation"))
+        self.assertTrue(_url_matches_slug("/roms/playstation-4/bloodborne", "playstation-4"))
+        self.assertFalse(_url_matches_slug("/roms/xbox-360/halo-3", "xbox"))
+        self.assertFalse(_url_matches_slug("/roms/wii-u/splatoon", "wii"))
+        self.assertTrue(_url_matches_slug("/roms/wii/mario-galaxy", "wii"))
+        self.assertFalse(_url_matches_slug("/roms/gba/golden-sun", "gb"))
+        self.assertTrue(_url_matches_slug("/roms/gb/tetris", "gb"))
+        self.assertFalse(_url_matches_slug("/roms/snes/chrono-trigger", "nes"))
+        self.assertFalse(_url_matches_slug("/roms/sega-genesis/sonic", "nes"))
+
+    def test_torrent_providers_reject_untagged_pc_and_wrong_console(self):
+        requested_urls = []
+
+        class FakeResp:
+            def __init__(self, status_code=200, json_data=None, text="", headers=None):
+                self.status_code = status_code
+                self._json = json_data
+                self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+                self.headers = headers or {"content-type": "application/json"}
+
+            def json(self):
+                return self._json
+
+        class FakeAsyncClient:
+            def __init__(self, handler):
+                self._handler = handler
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, **kwargs):
+                requested_urls.append(url)
+                return self._handler(url)
+
+        # 1. JsonTorrentApiProvider: rejects untagged PC torrent & Switch 1 release when Switch2 is requested
+        tpb_payload = [
+            {"name": "Monster Hunter Stories 3: Twisted Reflection", "info_hash": "a" * 40, "seeders": 50, "size": 5_000_000_000},
+            {"name": "Monster Hunter Stories 3: Twisted Reflection [Switch] [NSP]", "info_hash": "b" * 40, "seeders": 20, "size": 4_000_000_000},
+            {"name": "Monster Hunter Stories 3: Twisted Reflection [Switch 2]", "info_hash": "c" * 40, "seeders": 15, "size": 6_000_000_000},
+        ]
+        json_prov = JsonTorrentApiProvider("tpb", "TPB", "https://apibay.example.org/q.php")
+        with patch("app.scrapers.providers.json_torrent_provider.httpx.AsyncClient", return_value=FakeAsyncClient(lambda u: FakeResp(json_data=tpb_payload))):
+            j_res = asyncio.run(json_prov.search("Monster Hunter Stories 3: Twisted Reflection", "Switch2"))
+        self.assertEqual(len(j_res), 1)
+        self.assertIn("[Switch 2]", j_res[0]["title"])
+        # Ensure bare untagged query is NOT dispatched for Switch2
+        self.assertFalse(any(u.endswith("q=Monster+Hunter+Stories+3+Twisted+Reflection&cat=400") for u in requested_urls))
+
+        # 2. RssTorrentFeedProvider: rejects untagged and [PC] items when PS5 is requested
+        rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss><channel>
+          <item><title>Elden Ring</title><link>magnet:?xt=urn:btih:1111111111111111111111111111111111111111</link></item>
+          <item><title>Elden Ring [PS4]</title><link>magnet:?xt=urn:btih:2222222222222222222222222222222222222222</link></item>
+          <item><title>Elden Ring [PS5]</title><link>magnet:?xt=urn:btih:3333333333333333333333333333333333333333</link></item>
+        </channel></rss>"""
+        rss_prov = RssTorrentFeedProvider("nyaa", "Nyaa", "https://nyaa.example.org")
+        with patch("app.scrapers.providers.rss_torrent_provider.httpx.AsyncClient", return_value=FakeAsyncClient(lambda u: FakeResp(text=rss_xml, headers={"content-type": "application/xml"}))):
+            r_res = asyncio.run(rss_prov.search("Elden Ring", "PS5"))
+        self.assertEqual(len(r_res), 1)
+        self.assertEqual(r_res[0]["title"], "Elden Ring [PS5]")
+
+        # 3. TorznabSearchProvider: rejects wrong Torznab category (4050 Windows) & conflicting console tags
+        torz_payload = {
+            "channel": {
+                "item": [
+                    {"title": "Hollow Knight", "category": "4050", "link": "https://idx.example/pc.torrent", "size": 2000000, "seeders": 10},
+                    {"title": "Hollow Knight [PS4]", "category": "1180", "link": "https://idx.example/ps4.torrent", "size": 2000000, "seeders": 10},
+                    {"title": "Hollow Knight [Switch]", "category": "1000", "link": "https://idx.example/nsw.torrent", "size": 2000000, "seeders": 10},
+                ]
+            }
+        }
+        torz_prov = TorznabSearchProvider("tz2", "Tz2", "http://127.0.0.1:9696/api", "k")
+        with patch("app.scrapers.providers.torznab_provider.httpx.AsyncClient", return_value=FakeAsyncClient(lambda u: FakeResp(json_data=torz_payload))):
+            t_res = asyncio.run(torz_prov.search("Hollow Knight", "Switch"))
+        self.assertEqual(len(t_res), 1)
+        self.assertEqual(t_res[0]["title"], "Hollow Knight [Switch]")
+
+    def test_get_rom_mirrors_drops_wrong_platform_after_rd_check(self):
+        fake_source = {
+            "id": "nsw-src",
+            "name": "SwitchSource",
+            "url": "https://switchsrc.example.com",
+            "adapter": "wp_hoster",
+            "platforms": ["Switch"],
+            "supports_direct_download": True,
+            "priority": 10,
+            "config": {},
+        }
+        fake_scraped = [
+            {
+                "title": "Hades [Base Game]",
+                "platform": "Switch",
+                "filename": "Hades_Base.nsp",
+                "direct_url": "https://1fichier.com/?wrongpcfile001",
+                "source_id": "nsw-src",
+                "source_name": "SwitchSource",
+                "is_direct_downloadable": True,
+                "match_score": 1.0,
+                "release_role": "base",
+            },
+            {
+                "title": "Hades [Base Game NSP]",
+                "platform": "Switch",
+                "filename": "Hades_Base.nsp",
+                "direct_url": "https://1fichier.com/?validswitch002",
+                "source_id": "nsw-src",
+                "source_name": "SwitchSource",
+                "is_direct_downloadable": True,
+                "match_score": 1.0,
+                "release_role": "base",
+            },
+        ]
+
+        async def _fake_rd_check(url):
+            if "wrongpcfile001" in url:
+                return {"status": "ok", "filename": "Hades-GOG-Setup.exe", "filesize": 4_000_000_000}
+            return {"status": "ok", "filename": "Hades [0100535012974000][v0].nsp", "filesize": 6_000_000_000}
+
+        with (
+            patch("app.services.mirror_resolver.list_mirror_sources", return_value=[fake_source]),
+            patch("app.services.mirror_resolver.is_realdebrid_active", return_value=True),
+            patch("app.services.mirror_resolver.get_torrent_mode", return_value="rd_only"),
+            patch.object(mirror_resolver, "scrape_source", return_value=fake_scraped),
+            patch("app.services.mirror_resolver.check_hoster_link", side_effect=_fake_rd_check),
+            patch("app.scrapers.providers.manager.get_active_provider_instances", return_value=[]),
+        ):
+            mirrors = asyncio.run(mirror_resolver.get_rom_mirrors("Hades", "Switch"))
+        self.assertEqual(len(mirrors), 1)
+        self.assertIn("validswitch002", mirrors[0]["direct_url"])
 
 
 if __name__ == "__main__":

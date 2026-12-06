@@ -129,7 +129,7 @@ class StremioAddonProvider(BaseSearchProvider):
             raw_title = str(st.get("title") or st.get("name") or (st.get("behaviorHints") or {}).get("filename") or "").strip()
             line_title = raw_title.splitlines()[0].strip() if raw_title else ""
             fname = str((st.get("behaviorHints") or {}).get("filename") or line_title).strip()
-            if not line_title or _platform_conflicts(f"{line_title} {raw_title}", platform, query_title=query):
+            if not line_title or _platform_conflicts(f"{line_title} {raw_title} {fname} {st.get('url') or ''}", platform, query_title=query):
                 continue
             matched, m_score = title_matches_game(query, line_title, candidate_filename=fname, platform=platform, strict=True)
             if not matched:

@@ -265,8 +265,7 @@ def _scan_installed_games_sync() -> List[Dict[str, Any]]:
     # One batched SQL query for all metadata across discovered platforms (O(1) dict matching instead of 10k+ SQLite queries)
     by_plat_title: Dict[tuple, Dict[str, Any]] = {}
     by_plat_norm: Dict[tuple, Dict[str, Any]] = {}
-    by_slug: Dict[str, Dict[str, Any]] = {}
-    by_title: Dict[str, Dict[str, Any]] = {}
+    by_plat_slug: Dict[tuple, Dict[str, Any]] = {}
 
     if present_canon_plats and discovered:
         plats_list = list(present_canon_plats)
@@ -291,9 +290,7 @@ def _scan_installed_games_sync() -> List[Dict[str, Any]]:
             if t_norm:
                 by_plat_norm.setdefault((p_low, t_norm), gd)
             if s_str:
-                by_slug.setdefault(s_str.lower(), gd)
-            if t_low:
-                by_title.setdefault(t_low, gd)
+                by_plat_slug.setdefault((p_low, s_str.lower()), gd)
 
     conn.close()
 
@@ -324,8 +321,7 @@ def _scan_installed_games_sync() -> List[Dict[str, Any]]:
             by_plat_title.get((p_low, clean_low))
             or by_plat_title.get((p_low, stem_low))
             or by_plat_norm.get((p_low, stripped_q))
-            or by_slug.get(stem_low)
-            or by_title.get(clean_low)
+            or by_plat_slug.get((p_low, stem_low))
             or {}
         )
 
@@ -467,10 +463,20 @@ async def start_download(payload: Dict[str, Any] = Body(...)):
         else:
             raise HTTPException(status_code=400, detail="No P2P torrent magnet link configured for this game.")
 
-    url = payload.get("direct_url") or game["direct_download_url"] or ""
+    explicit_url = payload.get("direct_url")
+    url = explicit_url or game["direct_download_url"] or ""
 
-    # If the URL is empty or an expired/temporary token link, resolve from configured BYOS sources
-    is_temp_or_dead = not url or "gAAAAAB" in url or ("expires=" in url and "sig=" in url)
+    # If the URL is empty, expired/temp token, or a stale cross-platform/untagged cached DB link, re-resolve from live sources
+    from ..services.mirror_resolver import _has_positive_platform_evidence, _platform_conflicts
+    cached_plat_mismatch = False
+    if url and not explicit_url:
+        u_unq = urllib.parse.unquote(str(url))
+        p_up = (game["platform"] or "").strip().upper()
+        cached_plat_mismatch = _platform_conflicts(u_unq, game["platform"], query_title=game["title"])
+        if not cached_plat_mismatch and str(url).startswith("magnet:") and p_up and p_up not in ("ALL", "RETRO", "WINDOWS"):
+            if not _has_positive_platform_evidence(u_unq, game["platform"]):
+                cached_plat_mismatch = True
+    is_temp_or_dead = not url or "gAAAAAB" in url or ("expires=" in url and "sig=" in url) or cached_plat_mismatch
     if is_temp_or_dead:
         mirrors = await mirror_resolver.get_rom_mirrors(game["title"], game["platform"])
         if mirrors:
@@ -632,6 +638,7 @@ async def start_bundle_download(payload: Dict[str, Any] = Body(...)):
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
 
+    from ..services.mirror_resolver import _platform_conflicts
     prepared: List[Dict[str, Any]] = []
     seen_urls = set()
     for idx, entry in enumerate(items[:24], start=1):
@@ -643,6 +650,13 @@ async def start_bundle_download(payload: Dict[str, Any] = Body(...)):
         try:
             url = validate_url(url, allow_magnet=True, allow_loopback=False)
         except ValueError:
+            continue
+        filename = str(entry.get("filename") or "").strip()
+        if _platform_conflicts(
+            f"{entry.get('title', '')} {filename} {entry.get('page_url', '')} {urllib.parse.unquote(url)}",
+            game["platform"],
+            query_title=game["title"],
+        ):
             continue
         seen_urls.add(url)
 
@@ -656,7 +670,6 @@ async def start_bundle_download(payload: Dict[str, Any] = Body(...)):
         suffix = f" [{role_tag} Part {part_num}]" if part_num else (f" [{role_tag}]" if len(items) > 1 else "")
         item_title = f"{game['title']}{suffix}"
 
-        filename = str(entry.get("filename") or "").strip()
         if not filename:
             raw_name = os.path.basename(urllib.parse.urlparse(url).path)
             filename = urllib.parse.unquote(raw_name) if raw_name else f"{game['title']}_{role_tag}_{idx}.zip"
