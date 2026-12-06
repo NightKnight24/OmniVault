@@ -168,7 +168,7 @@ def _scan_installed_games_sync() -> List[Dict[str, Any]]:
         ".zip", ".7z", ".rar", ".sfc", ".smc", ".nes", ".z64", ".n64", ".v64",
         ".gba", ".gb", ".gbc", ".nds", ".dsi", ".iso", ".chd", ".rvz", ".cso", ".gcm",
         ".pce", ".sms", ".gg", ".a26", ".a78", ".md", ".gen", ".bin", ".cue", ".pbp",
-        ".3ds", ".cia", ".vpk", ".pkg", ".nsp", ".xci", ".nsz", ".xcz", ".wux", ".wud", ".rpx", ".xbe", ".xex",
+        ".3ds", ".cia", ".vpk", ".pkg", ".nsp", ".xci", ".nsz", ".xcz", ".nup", ".wux", ".wud", ".rpx", ".xbe", ".xex",
         ".dmg", ".exe", ".msi", ".toast", ".img",
     }
 

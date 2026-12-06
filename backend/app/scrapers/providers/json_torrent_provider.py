@@ -28,7 +28,7 @@ DEFAULT_PLATFORM_TAGS: Dict[str, List[str]] = {
     "Windows": ["PC", "Windows"],
     "macOS": ["macOS", "Mac"],
     "Switch": ["Switch", "NSP", "XCI"],
-    "Switch2": ["Switch 2", "Switch2", "NSW2"],
+    "Switch2": ["Switch 2", "Switch2", "NS2", "NSW2", "NUP"],
     "Wii": ["Wii"],
     "WiiU": ["Wii U", "WiiU"],
     "GameCube": ["GameCube", "GCN"],

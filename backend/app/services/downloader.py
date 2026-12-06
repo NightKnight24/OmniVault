@@ -52,7 +52,7 @@ VALID_ROM_EXTS = {
     ".sfc", ".smc", ".nes", ".z64", ".n64", ".v64",
     ".gba", ".gb", ".gbc", ".nds", ".dsi", ".iso", ".chd", ".rvz", ".cso", ".gcm",
     ".pce", ".sms", ".gg", ".a26", ".a78", ".md", ".gen", ".bin", ".cue", ".pbp",
-    ".3ds", ".cia", ".vpk", ".pkg", ".nsp", ".xci", ".nsz", ".xcz", ".wux", ".wud", ".rpx", ".xbe", ".xex",
+    ".3ds", ".cia", ".vpk", ".pkg", ".nsp", ".xci", ".nsz", ".xcz", ".nup", ".wux", ".wud", ".rpx", ".xbe", ".xex",
     ".dmg", ".exe", ".msi", ".toast", ".img",
 }
 
@@ -1342,7 +1342,7 @@ async def download_file_worker(
                     if temp_path.exists():
                         file_size = temp_path.stat().st_size
                         ext = dest_path.suffix.lower()
-                        is_disc = ext in (".pkg", ".iso", ".wux", ".rvz", ".chd", ".nsp", ".xci", ".god")
+                        is_disc = ext in (".pkg", ".iso", ".wux", ".rvz", ".chd", ".nsp", ".xci", ".nup", ".god")
                         if is_disc and file_size < 1_000_000:
                             temp_path.unlink()
                             raise ValueError(f"Downloaded disc/package file is only {file_size} bytes (invalid dump or blocked download)")

@@ -237,7 +237,7 @@ def _is_quota_error_text(text: str) -> bool:
 
 
 _KNOWN_CLOUD_FILE_EXTS = {
-    ".nsp", ".xci", ".nsz", ".xcz", ".zip", ".7z", ".rar", ".iso", ".chd", ".rvz",
+    ".nsp", ".xci", ".nsz", ".xcz", ".nup", ".zip", ".7z", ".rar", ".iso", ".chd", ".rvz",
     ".pkg", ".cia", ".3ds", ".vpk", ".nds", ".dsi", ".gba", ".gbc", ".gb",
     ".sfc", ".smc", ".nes", ".z64", ".n64", ".v64", ".cso", ".pbp", ".wux", ".wud",
     ".rpx", ".xbe", ".xex", ".dmg", ".exe", ".msi", ".toast", ".bin", ".cue",

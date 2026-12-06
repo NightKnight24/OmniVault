@@ -46,7 +46,9 @@ from app.services.mirror_resolver import (
     _platform_conflicts,
     _url_matches_slug,
     build_release_bundles,
+    clean_title_for_search,
     mirror_resolver,
+    title_matches_game,
     validate_archive_member_names,
 )
 from app.services.torrent_policy import check_torrent_download_allowed, normalize_torrent_mode
@@ -1098,6 +1100,138 @@ class SecurityAndCoreTests(unittest.TestCase):
                     )
                 )
         self.assertFalse(upload_opened)
+
+    def test_switch2_scraping_and_false_rejection_fixes(self):
+        from app.services import mirror_resolver as mr_svc
+
+        # 1. NS2 / NSW2 tokens normalize cleanly and carry positive Switch2 evidence
+        self.assertTrue(title_matches_game("Mario Kart World", "Mario Kart World NS2 NSP", platform="Switch2", strict=True)[0])
+        self.assertTrue(_has_positive_platform_evidence("Mario Kart World NS2 NSP", "Switch2"))
+        self.assertTrue(title_matches_game("Donkey Kong Bananza", "Donkey Kong Bananza NSW2 XCI", platform="Switch2", strict=True)[0])
+        self.assertTrue(_has_positive_platform_evidence("Donkey Kong Bananza NSW2 XCI", "Switch2"))
+        self.assertTrue(title_matches_game("Aggelos 2", "Aggelos 2 Switch 2 NSP", platform="Switch2", strict=True)[0])
+
+        # 2. Switch 2 markers take precedence over parent '/switch/' path & clean site tagline
+        self.assertFalse(
+            _platform_conflicts(
+                "https://nswsite.example/switch/mario-kart-world-switch-2/ Mario Kart World [Switch 2] [NSP]",
+                "Switch2",
+                "Mario Kart World",
+            )
+        )
+        self.assertEqual(
+            mr_svc._strip_html_title_site_suffix("Mario Kart World Switch 2 NSP - NSWMara | Free Nintendo Switch ROMs"),
+            "Mario Kart World Switch 2 NSP",
+        )
+        # Switch 1 post without Switch 2 markers STILL conflicts with Switch2; PS5 still conflicts with Switch2
+        self.assertTrue(_platform_conflicts("Hollow Knight [Nintendo Switch] [NSP]", "Switch2", "Hollow Knight"))
+        self.assertTrue(_platform_conflicts("Mario Kart World [PS5]", "Switch2", "Mario Kart World"))
+
+        # 3. En-dash & Switch 2 Edition cleanup for search queries
+        self.assertEqual(
+            clean_title_for_search("Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV"),
+            "Super Mario Party Jamboree + Jamboree TV",
+        )
+
+        # 4. _scrape_wp_hoster on Switch-family source handles site <title>, parent breadcrumbs & Switch 2 exclusives
+        sw_source = {
+            "id": "nsw-fam",
+            "name": "NSWVault",
+            "url": "https://nswvault.example",
+            "adapter": "wp_hoster",
+            "platforms": ["Switch", "Switch2"],
+            "supports_direct_download": False,
+            "priority": 10,
+            "config": {"search_path": "/?s={query}", "link_selector": "h2 a", "file_kind": "rom"},
+        }
+
+        class FakeWPResp:
+            def __init__(self, status_code=200, text=""):
+                self.status_code = status_code
+                self.text = text
+
+        class FakeWPClient:
+            def __init__(self, pages):
+                self._pages = pages
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, **kwargs):
+                return FakeWPResp(200, self._pages.get(url, ""))
+
+        pages = {
+            "https://nswvault.example/?s=Mario%20Kart%20World": (
+                "<html><body><h2><a href='/switch/mario-kart-world-switch-2/'>Mario Kart World [Switch 2] [NSP]</a></h2></body></html>"
+            ),
+            "https://nswvault.example/switch/mario-kart-world-switch-2/": (
+                "<html><head><title>Mario Kart World Switch 2 NSP | Free Nintendo Switch ROMs</title></head>"
+                "<body><div class='breadcrumb'>Home > Nintendo Switch > Switch 2</div>"
+                "<h1>Mario Kart World Switch 2 NSP</h1>"
+                "<a href='https://1fichier.com/?mkwswitch2nsp01'>Download Base NSP</a></body></html>"
+            ),
+            "https://nswvault.example/?s=Donkey%20Kong%20Bananza": (
+                "<html><body><h2><a href='/roms/donkey-kong-bananza/'>Donkey Kong Bananza NSP</a></h2></body></html>"
+            ),
+            "https://nswvault.example/roms/donkey-kong-bananza/": (
+                "<html><head><title>Donkey Kong Bananza NSP - NSWVault</title></head>"
+                "<body><h1>Donkey Kong Bananza NSP</h1>"
+                "<a href='https://1fichier.com/?dkbananzansp01'>Download Base NSP</a></body></html>"
+            ),
+            "https://nswvault.example/?s=Hollow%20Knight": (
+                "<html><body><h2><a href='/roms/hollow-knight-switch/'>Hollow Knight [Nintendo Switch] [NSP]</a></h2></body></html>"
+            ),
+            "https://nswvault.example/roms/hollow-knight-switch/": (
+                "<html><head><title>Hollow Knight Nintendo Switch NSP</title></head>"
+                "<body><h1>Hollow Knight [Nintendo Switch] [NSP]</h1>"
+                "<a href='https://1fichier.com/?hkswitch1nsp01'>Download Base NSP</a></body></html>"
+            ),
+        }
+
+        with patch("app.services.mirror_resolver.httpx.AsyncClient", return_value=FakeWPClient(pages)):
+            # a) Multi-platform/Switch2 post with site Switch tagline & parent breadcrumb succeeds
+            with patch("app.services.mirror_resolver._game_exists_on_platform", return_value=True):
+                res_mkw = asyncio.run(mirror_resolver._scrape_wp_hoster(sw_source, "Mario Kart World", platform="Switch2", strict=True))
+                self.assertEqual(len(res_mkw), 1)
+                self.assertIn("mkwswitch2nsp01", res_mkw[0]["direct_url"])
+
+                # b) Cross-gen game Switch 1 release STILL rejected when Switch2 is requested
+                res_hk = asyncio.run(mirror_resolver._scrape_wp_hoster(sw_source, "Hollow Knight", platform="Switch2", strict=True))
+                self.assertEqual(res_hk, [])
+
+            # c) Switch 2 exclusive (not on Switch 1) passes even when post omits explicit 'Switch 2' label
+            with patch("app.services.mirror_resolver._game_exists_on_platform", return_value=False):
+                res_dk = asyncio.run(mirror_resolver._scrape_wp_hoster(sw_source, "Donkey Kong Bananza", platform="Switch2", strict=True))
+                self.assertEqual(len(res_dk), 1)
+                self.assertIn("dkbananzansp01", res_dk[0]["direct_url"])
+
+        # 5. Switch 2 .nup format, slug fallback on cluttered badge anchors & Switch1 exclusion of .nup
+        self.assertTrue(title_matches_game("Donkey Kong Bananza", "Donkey Kong Bananza Switch 2 NUP ROM Download", platform="Switch2", strict=True)[0])
+        self.assertFalse(_platform_conflicts("https://nswvault.com/nintendo-switch/roms/donkey-kong-bananza-nup-10.html", "Switch2", "Donkey Kong Bananza"))
+        self.assertTrue(_has_positive_platform_evidence("https://nswvault.com/nintendo-switch/roms/donkey-kong-bananza-nup-10.html", "Switch2"))
+        self.assertTrue(_platform_conflicts("Donkey Kong Bananza.nup", "Switch", "Donkey Kong Bananza"))
+
+        nup_pages = {
+            "https://nswvault.example/?s=Donkey%20Kong%20Bananza": (
+                "<html><body><h2><a href='/nintendo-switch/roms/donkey-kong-bananza-nup-10.html'>EXCLUSIVES Donkey Kong Bananza 3.7 Nintendo 18 GB</a></h2></body></html>"
+            ),
+            "https://nswvault.example/nintendo-switch/roms/donkey-kong-bananza-nup-10.html": (
+                "<html><head><title>Donkey Kong Bananza NUP Switch 2 ROM Download</title></head>"
+                "<body><h1>Donkey Kong Bananza Switch 2 NUP ROM Download</h1>"
+                "<a href='https://send.now/koouzfe55kg1'>Download Part 1</a></body></html>"
+            ),
+        }
+        with (
+            patch("app.services.mirror_resolver.httpx.AsyncClient", return_value=FakeWPClient(nup_pages)),
+            patch("app.services.mirror_resolver._game_exists_on_platform", return_value=True),
+        ):
+            res_nup = asyncio.run(mirror_resolver._scrape_wp_hoster(sw_source, "Donkey Kong Bananza", platform="Switch2", strict=True))
+            self.assertEqual(len(res_nup), 1)
+            self.assertEqual(res_nup[0]["direct_url"], "https://send.now/koouzfe55kg1")
+            self.assertTrue(res_nup[0]["filename"].endswith(".nup"))
 
 
 if __name__ == "__main__":

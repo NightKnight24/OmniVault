@@ -26,6 +26,7 @@ DEBRID_HOSTER_DOMAINS = (
     "ddownload.com",
     "usersdrive.com",
     "send.cm",
+    "send.now",
 )
 
 _NON_GAME_EXTENSIONS = (

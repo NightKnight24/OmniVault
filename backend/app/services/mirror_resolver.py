@@ -82,7 +82,7 @@ ARCHIVE_ROM_EXTS = (
     ".gba", ".gbc", ".gb", ".nds", ".3ds", ".cia", ".iso", ".chd",
     ".rvz", ".cso", ".pbp", ".bin", ".nsp", ".xci", ".nsz", ".vpk",
     ".pkg", ".md", ".gen", ".sms", ".gg", ".pce", ".a26", ".a78",
-    ".ws", ".wsc", ".rom", ".dmg", ".exe", ".msi", ".img", ".toast", ".sit",
+    ".ws", ".wsc", ".rom", ".dmg", ".exe", ".msi", ".img", ".toast", ".sit", ".nup",
 )
 
 
@@ -382,13 +382,14 @@ def export_source_pack() -> Dict[str, Any]:
 
 
 def clean_title_for_search(title: str) -> str:
-    """Removes region tags, parentheses, brackets, inverted articles, apostrophes, and revision codes for fuzzy matching."""
-    s = re.sub(r"\(.*?\)", "", title or "")
+    """Removes region tags, platform editions, parentheses, brackets, inverted articles, apostrophes, and revision codes for fuzzy matching."""
+    s = _strip_platform_edition(title or "")
+    s = re.sub(r"\(.*?\)", "", s)
     s = re.sub(r"\[.*?\]", "", s)
     s = re.sub(r"(USA|Europe|Japan|En,Fr,De|Rev \d|v\d\.\d+)", "", s, flags=re.IGNORECASE)
     s = re.sub(r"^([^,]+),\s*(The|A|An)\b", r"\2 \1", s.strip(), flags=re.IGNORECASE)
-    s = s.replace("'", "").replace("’", "").replace("`", "")
-    s = re.sub(r"[:\-_/]", " ", s)
+    s = s.replace("'", "").replace("’", "").replace("`", "").replace("™", "").replace("®", "")
+    s = re.sub(r"[:\-–—_/]", " ", s)
     return " ".join(s.split()).strip()
 
 
@@ -425,7 +426,7 @@ _RELEASE_FORMAT_TOKENS = {
     "nsp", "xci", "nsz", "pkg", "cia", "vpk", "dmg", "iso", "rvz", "chd", "cso", "pbp",
     "repack", "fitgirl", "dodi", "gog", "multilanguage", "ps5", "ps4", "ps3", "ps2", "ps1", "psx",
     "psp", "psvita", "xbox360", "3ds", "2ds", "nds", "wiiu", "n64", "snes", "nes", "gba", "gbc",
-    "nsw", "switch2", "macos", "macintosh", "pc", "dos", "eur", "usa", "jpn", "decrypted",
+    "nsw", "ns2", "nsw2", "switch2", "nup", "macos", "macintosh", "pc", "dos", "eur", "usa", "jpn", "decrypted",
     "trimmed", "fullrip", "scene", "backport", "patch", "update", "dlc", "addon",
 }
 
@@ -476,7 +477,7 @@ _BAD_MARKER_RE = re.compile(
 )
 
 _PRESERVED_COMPOUND_RE = re.compile(
-    r"\b(ps[1-5x]|xbox360|switch2|wiiu|n64|3ds|2ds|3do|c64|x64|x86|2k\d{2}|3d|2d|4k|f1)\b",
+    r"\b(ps[1-5x]|xbox360|switch2|nsw2|ns2|wiiu|n64|3ds|2ds|3do|c64|x64|x86|2k\d{2}|3d|2d|4k|f1)\b",
     re.IGNORECASE,
 )
 
@@ -492,7 +493,7 @@ def _raw_alpha_words(text: str) -> set:
 
 
 _PLATFORM_EDITION_RE = re.compile(
-    r"(?:-|–|:)?\s*\b(?:nintendo\s+switch\s+2|nintendo\s+switch|switch\s*2|wii\s*u|wii|ps[345]|xbox(?:\s*360)?|pc|mac(?:os)?)\s+edition\b",
+    r"(?:-|–|—|:)?\s*\b(?:nintendo\s+switch\s+2|nintendo\s+switch|switch\s*2|wii\s*u|wii|ps[345]|xbox(?:\s*360)?|pc|mac(?:os)?)\s+edition\b",
     re.IGNORECASE,
 )
 
@@ -521,7 +522,7 @@ def _extract_match_tokens(
     s = _fold_ascii(raw_title).strip()
     # Strip file extensions at the end of filenames
     s = re.sub(
-        r"\.(?:zip|7z|rar|nsp|xci|nsz|pkg|iso|chd|rvz|cia|3ds|vpk|dmg|exe|msi|toast|img|sfc|smc|nes|gba|gbc|gb|nds|z64|n64|rom|bin|cue|cso|pbp)$",
+        r"\.(?:zip|7z|rar|nsp|xci|nsz|nup|pkg|iso|chd|rvz|cia|3ds|vpk|dmg|exe|msi|toast|img|sfc|smc|nes|gba|gbc|gb|nds|z64|n64|rom|bin|cue|cso|pbp)$",
         "",
         s,
         flags=re.IGNORECASE,
@@ -551,8 +552,8 @@ def _extract_match_tokens(
         s = re.sub(r"\bplaystation\s*[1-5]\b", " ", s, flags=re.IGNORECASE)
     if "xbox" not in p_words:
         s = re.sub(r"\bxbox\s*(?:360|one|series\s*[xs])\b", " ", s, flags=re.IGNORECASE)
-    if "switch" not in p_words and "2" not in p_words:
-        s = re.sub(r"\b(?:nintendo\s+)?switch\s+2\b", " ", s, flags=re.IGNORECASE)
+    if "switch" not in p_words:
+        s = re.sub(r"\b(?:nintendo\s+)?switch\s*2\b|\bnsw\s*2\b|\bns\s*2\b", " ", s, flags=re.IGNORECASE)
 
     # Strip software versions, firmware requirements, disc/part archive splits, Switch upd revisions, multi-lang counts
     s = re.sub(r"\.(?:part)\s*\d+\b", " ", s, flags=re.IGNORECASE)
@@ -805,6 +806,7 @@ def _strip_url_host(text: str) -> str:
 
 
 _EXTENSION_ALLOWED_PLATFORMS: Dict[str, set] = {
+    "nup": {"SWITCH2"},
     "nsp": {"SWITCH", "SWITCH2"},
     "xci": {"SWITCH", "SWITCH2"},
     "nsz": {"SWITCH", "SWITCH2"},
@@ -892,7 +894,7 @@ _PLATFORM_CONFLICT_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("PS1", re.compile(r"\bps1\b|\bpsx\b|\bplaystation[\s_-]*(?:1|one)\b|/playstation/(?!\d)", re.I)),
     ("PSP", re.compile(r"[\[\(]\s*psp\s*[\]\)]|\bpsp\b|\bplaystation[\s_-]*portable\b", re.I)),
     ("PSVITA", re.compile(r"\bpsvita\b|\bps[\s_-]*vita\b|\bplaystation[\s_-]*vita\b|(?<![a-z0-9])(?:pcse|pcsb|pcsa|pcsg)\d{5}(?![a-z0-9])", re.I)),
-    ("SWITCH2", re.compile(r"\bnintendo[\s_-]*switch[\s_-]*2\b|\bswitch[\s_-]*2\b|\bswitch2\b|\bnsw[\s_-]*2\b|\bnsw2\b|(?<![a-f0-9])0400[0-9a-f]{12}(?![a-f0-9])", re.I)),
+    ("SWITCH2", re.compile(r"\bnintendo[\s_-]*switch[\s_-]*2\b|\bswitch[\s_-]*2\b|\bswitch2\b|\bnsw[\s_-]*2\b|\bnsw2\b|\bns[\s_-]*2\b|\bns2\b|\bnup\b|(?<![a-f0-9])0400[0-9a-f]{12}(?![a-f0-9])", re.I)),
     ("SWITCH", re.compile(r"\bnintendo[\s_-]+switch\b(?![\s_-]*2)|\bnsw\b(?![\s_-]*2)|[\[\(]\s*switch\s*[\]\)]|/(?:nintendo-?)?switch/(?!2\b)", re.I)),
     ("3DS", re.compile(r"\bnintendo[\s_-]+3ds\b|[\[\(]\s*3ds\s*[\]\)]|\b3ds\b", re.I)),
     ("NDS", re.compile(r"\bnintendo[\s_-]+ds\b|[\[\(]\s*nds\s*[\]\)]|\bnds\b", re.I)),
@@ -956,7 +958,7 @@ _COMPATIBLE_PLATFORMS: Dict[str, set] = {
 }
 
 _POSITIVE_PLATFORM_PATTERNS: Dict[str, re.Pattern] = {
-    "SWITCH2": re.compile(r"\bnintendo[\s_-]*switch[\s_-]*2\b|\bswitch[\s_-]*2\b|\bswitch2\b|\bnsw[\s_-]*2\b|\bnsw2\b|(?<![a-f0-9])0400[0-9a-f]{12}(?![a-f0-9])", re.I),
+    "SWITCH2": re.compile(r"\bnintendo[\s_-]*switch[\s_-]*2\b|\bswitch[\s_-]*2\b|\bswitch2\b|\bnsw[\s_-]*2\b|\bnsw2\b|\bns[\s_-]*2\b|\bns2\b|\bnup\b|\.nup(?![a-z0-9])|(?<![a-f0-9])0400[0-9a-f]{12}(?![a-f0-9])", re.I),
     "SWITCH": re.compile(r"\bnintendo[\s_-]*switch\b(?![\s_-]*2)|\bswitch\b(?![\s_-]*2)|\bnsw\b(?![\s_-]*2)|\.(?:nsp|xci|nsz|xcz)(?![a-z0-9])|(?<![a-f0-9])0100[0-9a-f]{12}(?![a-f0-9])", re.I),
     "PS5": re.compile(r"\bps5\b|\bplaystation[\s_-]*5\b|(?<![a-z0-9])ppsa\d{5}(?![a-z0-9])|\.pkg(?![a-z0-9])", re.I),
     "PS4": re.compile(r"\bps4\b|\bplaystation[\s_-]*4\b|(?<![a-z0-9])cusa\d{5}(?![a-z0-9])|\.pkg(?![a-z0-9])", re.I),
@@ -1004,6 +1006,59 @@ _POSITIVE_PLATFORM_PATTERNS: Dict[str, re.Pattern] = {
 }
 
 
+_GAME_PLATFORM_EXISTS_CACHE: Dict[Tuple[str, str], bool] = {}
+
+
+def _strip_html_title_site_suffix(doc_title: str) -> str:
+    """Removes trailing site tagline branding after | / :: / — / - so header taglines like '| Free Nintendo Switch ROMs' do not falsely reject Switch 2 posts."""
+    raw = (doc_title or "").strip()
+    if not raw:
+        return ""
+    for sep in (" | ", " :: ", " — "):
+        if sep in raw:
+            raw = raw.split(sep, 1)[0].strip()
+    if " - " in raw:
+        parts = raw.rsplit(" - ", 1)
+        tail = parts[1].lower()
+        if any(w in tail for w in ("rom", "roms", "download", "free", "nsw", "switch", "game", "vault", "brew", "jungle")):
+            raw = parts[0].strip()
+    return raw
+
+
+def _game_exists_on_platform(title: str, platform: str) -> bool:
+    """Checks (with bounded process cache) whether a game title exists in the local catalog for the given platform."""
+    norm_target = clean_title_for_search(title).lower()
+    plat_clean = (platform or "").strip().lower()
+    if not norm_target or not plat_clean:
+        return False
+    cache_key = (plat_clean, norm_target)
+    if cache_key in _GAME_PLATFORM_EXISTS_CACHE:
+        return _GAME_PLATFORM_EXISTS_CACHE[cache_key]
+
+    exists = False
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        first_word = norm_target.split()[0]
+        rows = cur.execute(
+            "SELECT title FROM games WHERE LOWER(platform) = ? AND LOWER(title) LIKE ? LIMIT 25",
+            (plat_clean, f"%{first_word}%"),
+        ).fetchall()
+        conn.close()
+        for r in rows:
+            cand_norm = clean_title_for_search(str(r[0] or "")).lower()
+            if cand_norm == norm_target:
+                exists = True
+                break
+    except Exception:
+        exists = False
+
+    if len(_GAME_PLATFORM_EXISTS_CACHE) >= 512:
+        _GAME_PLATFORM_EXISTS_CACHE.clear()
+    _GAME_PLATFORM_EXISTS_CACHE[cache_key] = exists
+    return exists
+
+
 def _platform_conflicts(candidate_text: str, platform: Optional[str], query_title: str = "") -> bool:
     """Rejects candidates explicitly tagged for an incompatible console or incompatible ROM file extension."""
     plat_up = (platform or "").strip().upper()
@@ -1015,6 +1070,9 @@ def _platform_conflicts(candidate_text: str, platform: Optional[str], query_titl
     allowed = _COMPATIBLE_PLATFORMS.get(plat_up, {plat_up})
     text_low = _fold_ascii(stripped).lower()
     q_low = _fold_ascii(query_title or "").lower()
+    # If target is SWITCH2 and candidate explicitly marks itself Switch 2/NS2/NSW2, do not reject on parent 'Nintendo Switch' category path
+    if plat_up == "SWITCH2" and _POSITIVE_PLATFORM_PATTERNS["SWITCH2"].search(text_low):
+        allowed = allowed | {"SWITCH"}
     for tag_plat, pat in _PLATFORM_CONFLICT_PATTERNS:
         if tag_plat in allowed:
             continue
@@ -1201,7 +1259,9 @@ def _classify_release_stream(anchor_text: str, href: str, platform: str, is_pkg:
     elif plat_up == "PSVITA":
         ext = ".vpk"
     elif plat_up in ("SWITCH", "SWITCH2"):
-        if ".xci" in combined or "xci" in (anchor_text or "").lower():
+        if plat_up == "SWITCH2" and (".nup" in combined or re.search(r"\bnup\b", combined)):
+            ext = ".nup"
+        elif ".xci" in combined or "xci" in (anchor_text or "").lower():
             ext = ".xci"
         elif ".nsz" in combined or "nsz" in (anchor_text or "").lower():
             ext = ".nsz"
@@ -1553,9 +1613,12 @@ class MirrorResolver:
         plat_up = (platform or "").strip().upper()
         # Override legacy Switch2->Switch keyword copy so Switch 2 requires explicit Switch 2 indicators
         if plat_up == "SWITCH2" and isinstance(p_keywords, list) and "switch" in [str(k).lower() for k in p_keywords] and "switch2" not in [str(k).lower() for k in p_keywords] and "switch 2" not in [str(k).lower() for k in p_keywords]:
-            p_keywords = ["switch 2", "switch2", "nsw2"]
+            p_keywords = ["switch 2", "switch2", "nsw2", "ns2", "nup"]
         source_plats = [str(p).strip().upper() for p in (source.get("platforms") or []) if str(p).strip()]
         is_multi_platform = (not source_plats) or ("ALL" in source_plats) or ("ALL SYSTEMS" in source_plats) or (len(set(source_plats)) > 1)
+        is_switch_family_source = bool(source_plats) and set(source_plats).issubset({"SWITCH", "SWITCH2"})
+        is_switch2_exclusive = bool(plat_up == "SWITCH2" and is_switch_family_source and not _game_exists_on_platform(query, "Switch"))
+        eff_conflict_plat = "Switch" if is_switch2_exclusive else platform
         title_clean_regex = cfg.get("title_clean_regex")
         subpage_link_regex = str(cfg.get("subpage_link_regex") or "")
         is_pkg = str(cfg.get("file_kind") or "").lower() == "pkg"
@@ -1572,9 +1635,9 @@ class MirrorResolver:
                 headers=browser_headers,
                 event_hooks={"response": [make_ssrf_redirect_hook(allow_loopback=False)]},
             ) as client:
-                def _collect_scored_candidates(doc_soup: BeautifulSoup) -> List[Tuple[float, int, str, str]]:
+                def _collect_scored_candidates(doc_soup: BeautifulSoup) -> List[Tuple[float, int, str, str, str, str]]:
                     anchors = doc_soup.select(link_selector) if link_selector else doc_soup.find_all("a", href=True)
-                    collected: List[Tuple[float, int, str, str]] = []
+                    collected: List[Tuple[float, int, str, str, str, str]] = []
                     seen_posts = set()
 
                     for a in anchors:
@@ -1596,7 +1659,7 @@ class MirrorResolver:
 
                         parent = a.find_parent(["article", "li", "tr"])
                         card_txt = parent.get_text(" ", strip=True)[:300] if parent else text
-                        if _platform_conflicts(f"{text} {abs_href}", platform, query_title=query):
+                        if _platform_conflicts(f"{text} {abs_href}", eff_conflict_plat, query_title=query):
                             continue
 
                         low_combo = f"{low_text} {card_txt.lower()} {_strip_url_host(low_href).lower()}"
@@ -1610,9 +1673,9 @@ class MirrorResolver:
                             clean_title = re.sub(r"\s+", " ", clean_title).strip(" -:") or text
 
                         matched, m_score = title_matches_game(query, clean_title, platform=platform, strict=strict)
-                        if not matched and len(clean_title) > 30:
+                        if not matched:
                             leaf_slug = re.sub(r"\.(?:html?|php|aspx)$", "", abs_href.rstrip("/").rsplit("/", 1)[-1], flags=re.IGNORECASE)
-                            leaf_slug = re.sub(r"[-_](?:nsp|xci|nsz|pkg|rom|iso|cia|vpk)(?:[-_]\d+)?$", "", leaf_slug, flags=re.IGNORECASE)
+                            leaf_slug = re.sub(r"[-_](?:nsp|xci|nsz|nup|pkg|rom|iso|cia|vpk)(?:[-_]\d+)?$", "", leaf_slug, flags=re.IGNORECASE)
                             leaf_slug = leaf_slug.replace("-", " ").replace("_", " ").strip()
                             slug_ok, slug_score = title_matches_game(query, leaf_slug, platform=platform, strict=strict)
                             if slug_ok:
@@ -1624,17 +1687,17 @@ class MirrorResolver:
 
                         part_prio = 0 if not re.search(r"\b(update|dlc|patch|backport)\b", low_text) else 1
                         seen_posts.add(abs_href)
-                        collected.append((m_score, part_prio, abs_href, clean_title))
+                        collected.append((m_score, part_prio, abs_href, clean_title, text, card_txt))
                     return collected
 
                 resp = await client.get(search_url)
-                scored_candidates: List[Tuple[float, int, str, str]] = []
+                scored_candidates: List[Tuple[float, int, str, str, str, str]] = []
                 if resp.status_code == 200:
                     scored_candidates = _collect_scored_candidates(BeautifulSoup(resp.text, "html.parser"))
 
                 # Fallback core query if full title with subtitle returned zero results (still strictly verified against full query!)
-                if not scored_candidates and (":" in query or " - " in query):
-                    short_raw = clean_title_for_search(query.split(" - ")[0].split(":")[0])
+                if not scored_candidates and any(sep in query for sep in (":", " - ", " – ", " — ", " + ")):
+                    short_raw = clean_title_for_search(re.split(r"\s*[:+\-–—]\s*", query)[0])
                     q_digits = re.findall(r"\b\d+\b", clean_q)
                     if (
                         short_raw
@@ -1649,9 +1712,9 @@ class MirrorResolver:
 
                 scored_candidates.sort(key=lambda item: (-item[0], item[1]))
                 max_posts = 4 if limit >= 8 else 3
-                post_candidates = [(href, ttl, sc) for sc, _, href, ttl in scored_candidates[:max_posts]]
+                post_candidates = [(href, ttl, sc, raw_a, card_t) for sc, _, href, ttl, raw_a, card_t in scored_candidates[:max_posts]]
 
-                for post_url, post_title, post_score in post_candidates:
+                for post_url, post_title, post_score, raw_anchor_txt, raw_card_txt in post_candidates:
                     inferred_plat = platform or "Retro"
                     if not platform:
                         low_t = post_title.lower()
@@ -1675,7 +1738,8 @@ class MirrorResolver:
                             inferred_plat = "PS3"
 
                     hoster_hits: List[Dict[str, Any]] = []
-                    post_meta_text = f"{_strip_url_host(post_url)} {post_title}"
+                    primary_post_text = f"{_strip_url_host(post_url)} {raw_anchor_txt}"
+                    cat_txt = ""
                     try:
                         p_resp = await client.get(post_url, timeout=7.0)
                         if p_resp.status_code == 200:
@@ -1684,10 +1748,11 @@ class MirrorResolver:
                             h1_raw_txt = h1_el.get_text(" ", strip=True) if h1_el else ""
                             title_el = p_soup.find("title")
                             doc_title_txt = title_el.get_text(" ", strip=True) if title_el else ""
+                            clean_doc_title = _strip_html_title_site_suffix(doc_title_txt)
                             cat_els = p_soup.select("a[rel*='category'], a[rel*='tag'], .cat-links, .breadcrumbs, .breadcrumb, .posted_in")
                             cat_txt = " ".join(c.get_text(" ", strip=True) for c in cat_els)[:400]
-                            post_meta_text = f"{_strip_url_host(post_url)} {post_title} {doc_title_txt} {h1_raw_txt} {cat_txt}".strip()
-                            if _platform_conflicts(post_meta_text, platform, query_title=query):
+                            primary_post_text = f"{_strip_url_host(post_url)} {raw_anchor_txt} {clean_doc_title} {h1_raw_txt}".strip()
+                            if _platform_conflicts(primary_post_text, eff_conflict_plat, query_title=query):
                                 continue
                             if h1_el:
                                 h1_txt = h1_raw_txt
@@ -1738,7 +1803,7 @@ class MirrorResolver:
                                     except ValueError:
                                         continue
                                 if valid_subs:
-                                    top_subs = valid_subs[:4]
+                                    top_subs = valid_subs[:8]
                                     sub_resps = await asyncio.gather(
                                         *[client.get(u, headers={"Referer": post_url}, timeout=6.0) for _, u, _ in top_subs],
                                         return_exceptions=True,
@@ -1779,7 +1844,7 @@ class MirrorResolver:
                                                         continue
                                                     visited_sub.add(h2_href)
                                                     hop2_queue.append((h2_href, sub_url))
-                                                    if len(hop2_queue) >= 4:
+                                                    if len(hop2_queue) >= 6:
                                                         break
                                         if len(results) + len(hoster_hits) >= limit:
                                             break
@@ -1787,10 +1852,10 @@ class MirrorResolver:
                                     # Follow 2nd-hop download subpages (e.g. NSWMara ?download -> ?download=1 -> hoster)
                                     if hop2_queue and len(results) + len(hoster_hits) < limit:
                                         h2_resps = await asyncio.gather(
-                                            *[client.get(u, headers={"Referer": ref}, timeout=6.0) for u, ref in hop2_queue[:4]],
+                                            *[client.get(u, headers={"Referer": ref}, timeout=6.0) for u, ref in hop2_queue[:6]],
                                             return_exceptions=True,
                                         )
-                                        for (h2_url, _), h2_resp in zip(hop2_queue[:4], h2_resps):
+                                        for (h2_url, _), h2_resp in zip(hop2_queue[:6], h2_resps):
                                             if isinstance(h2_resp, Exception) or h2_resp.status_code != 200:
                                                 continue
                                             h2_soup = BeautifulSoup(h2_resp.text, "html.parser")
@@ -1819,7 +1884,11 @@ class MirrorResolver:
                             f"{h.get('filename', '')} {h.get('title', '')} {_strip_url_host(str(h.get('direct_url') or ''))}"
                             for h in hoster_hits
                         )
-                        if not _has_positive_platform_evidence(f"{post_meta_text} {hit_meta}", platform):
+                        evidence_text = f"{primary_post_text} {raw_card_txt} {cat_txt} {hit_meta}"
+                        if is_switch2_exclusive:
+                            if not (_has_positive_platform_evidence(evidence_text, "Switch2") or _has_positive_platform_evidence(evidence_text, "Switch")):
+                                continue
+                        elif not _has_positive_platform_evidence(evidence_text, platform):
                             continue
 
                     for h in hoster_hits:
@@ -2654,6 +2723,17 @@ class MirrorResolver:
         seen_urls = set()
         rank = 1
 
+        switch_family_ids = {
+            s["id"]
+            for s in sources
+            if s.get("platforms")
+            and {str(p).strip().upper() for p in s.get("platforms", []) if str(p).strip()}.issubset({"SWITCH", "SWITCH2"})
+        }
+        is_sw2_exclusive = bool(
+            (platform or "").strip().upper() == "SWITCH2"
+            and not _game_exists_on_platform(query, "Switch")
+        )
+
         for slist in raw_stream_lists:
             if not isinstance(slist, list):
                 continue
@@ -2670,7 +2750,9 @@ class MirrorResolver:
                 cand_title = str(item.get("title") or "").strip()
                 cand_filename = str(item.get("filename") or "").strip()
                 cand_meta = f"{cand_title} {cand_filename} {item.get('page_url') or ''} {d_url}"
-                if _platform_conflicts(cand_meta, platform, query_title=query):
+                item_src_id = str(item.get("source_id") or "")
+                eff_agg_plat = "Switch" if (is_sw2_exclusive and item_src_id in switch_family_ids) else platform
+                if _platform_conflicts(cand_meta, eff_agg_plat, query_title=query):
                     continue
                 matched_ok, match_score = title_matches_game(
                     query,
@@ -2709,6 +2791,8 @@ class MirrorResolver:
                 fn = cand_filename.lower()
                 if fn.endswith(".nsp"):
                     fmt = "NSP"
+                elif fn.endswith(".nup"):
+                    fmt = "NUP"
                 elif fn.endswith(".xci"):
                     fmt = "XCI"
                 elif fn.endswith(".nsz"):
@@ -2981,6 +3065,20 @@ def build_release_bundles(
     if not mirrors:
         return []
 
+    switch_family_ids = set()
+    is_sw2_exclusive = False
+    if (platform or "").strip().upper() == "SWITCH2" and not _game_exists_on_platform(game_title, "Switch"):
+        is_sw2_exclusive = True
+        try:
+            switch_family_ids = {
+                s["id"]
+                for s in list_mirror_sources(enabled_only=False)
+                if s.get("platforms")
+                and {str(p).strip().upper() for p in s.get("platforms", []) if str(p).strip()}.issubset({"SWITCH", "SWITCH2"})
+            }
+        except Exception:
+            pass
+
     by_source: Dict[str, List[Dict[str, Any]]] = {}
     for m in mirrors:
         src_id = str(m.get("source_id") or "").strip()
@@ -2988,9 +3086,10 @@ def build_release_bundles(
             continue
         if not m.get("is_downloadable") or m.get("requires_realdebrid"):
             continue
+        eff_b_plat = "Switch" if (is_sw2_exclusive and src_id in switch_family_ids) else platform
         if _platform_conflicts(
             f"{m.get('title', '')} {m.get('filename', '')} {m.get('page_url') or ''} {m.get('direct_url') or ''}",
-            platform,
+            eff_b_plat,
             query_title=game_title,
         ):
             continue
