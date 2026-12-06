@@ -69,7 +69,7 @@ export default function GameDetailModal({
   const [liveMirror, setLiveMirror] = useState(null);
   const [mirrorError, setMirrorError] = useState(null);
   const [romMirrors, setRomMirrors] = useState([]);
-  const [mirrorGroups, setMirrorGroups] = useState({ direct: [], rd_only: [], torrents: [] });
+  const [mirrorGroups, setMirrorGroups] = useState({ direct: [], rd_only: [], torrents: [], web_hosters: [] });
   const [sourceGroupTab, setSourceGroupTab] = useState('all'); // 'all' | 'direct' | 'rd_only' | 'torrents'
   const [torrentMode, setTorrentMode] = useState('p2p');
   const [mirrorBundles, setMirrorBundles] = useState([]);
@@ -310,7 +310,7 @@ export default function GameDetailModal({
       })
       .catch(() => {});
     setRomMirrors([]);
-    setMirrorGroups({ direct: [], rd_only: [], torrents: [] });
+    setMirrorGroups({ direct: [], rd_only: [], torrents: [], web_hosters: [] });
     setSourceGroupTab('all');
     setMirrorBundles([]);
     setEmulatorsInfo({ emulators: [], nxnative: null });
@@ -327,11 +327,18 @@ export default function GameDetailModal({
         setRdUnlockedCount(Number(res?.realdebrid_unlocked_count || 0));
         const list = res?.mirrors || res?.streams || [];
         setRomMirrors(list);
-        if (res?.source_groups) setMirrorGroups(res.source_groups);
+        if (res?.source_groups) setMirrorGroups({ direct: [], rd_only: [], torrents: [], web_hosters: [], ...res.source_groups });
         if (res?.torrent_mode) setTorrentMode(res.torrent_mode);
         setMirrorBundles(res?.bundles || []);
         if (list.length > 0) {
           setLiveMirror(list[0]);
+        }
+        if (
+          typeof res?.file_size_mb === 'number' &&
+          Math.abs(res.file_size_mb - Number(game.file_size_mb || 0)) > 0.01 &&
+          onGameUpdated
+        ) {
+          onGameUpdated({ ...game, file_size_mb: res.file_size_mb });
         }
       })
       .catch(err => {
@@ -1019,9 +1026,37 @@ export default function GameDetailModal({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     {(() => {
-                      const readyMirror = romMirrors.find((m) => m.is_downloadable !== false && !m.requires_realdebrid);
-                      const fallbackLocked = !readyMirror ? romMirrors[0] : null;
-                      if (fallbackLocked && fallbackLocked.requires_realdebrid && !realdebridActive) {
+                      const readyMirror = romMirrors.find((m) => m.is_downloadable !== false && !m.requires_realdebrid && !m.is_web_hoster);
+                      const rdLockedMirror = !readyMirror ? romMirrors.find((m) => m.requires_realdebrid) : null;
+                      const webHosterMirror = (!readyMirror && !rdLockedMirror) ? romMirrors.find((m) => m.is_web_hoster) : null;
+
+                      if (readyMirror) {
+                        return (
+                          <button
+                            onClick={() => handleDownloadMirror(readyMirror)}
+                            className="flex items-center justify-between p-4 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-black font-bold transition-all shadow-glow-cyan hover:scale-[1.02] active:scale-98 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className="w-10 h-10 rounded-xl bg-black/20 flex items-center justify-center">
+                                <Download className="w-5 h-5 text-black" />
+                              </div>
+                              <div className="text-left">
+                                <div className="text-sm font-black tracking-wide">
+                                  {`Download ROM (${readyMirror.source_name})`}
+                                </div>
+                                <div className="text-[11px] text-black/80 font-semibold">
+                                  {`${readyMirror.quality} • ${readyMirror.file_size_mb > 0 ? formatModalSize(readyMirror.file_size_mb) : 'Ready In-App'}`}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="text-xs bg-black/20 px-2 py-1 rounded-md uppercase font-mono">
+                              {readyMirror?.format || game.rom_format || 'ROM'}
+                            </span>
+                          </button>
+                        );
+                      }
+
+                      if (rdLockedMirror && !realdebridActive) {
                         return (
                           <button
                             type="button"
@@ -1040,7 +1075,7 @@ export default function GameDetailModal({
                               </div>
                               <div className="text-left">
                                 <div className="text-sm font-black tracking-wide">
-                                  Unlock Hoster ({fallbackLocked.source_name})
+                                  Unlock Hoster ({rdLockedMirror.source_name})
                                 </div>
                                 <div className="text-[11px] text-black/80 font-semibold">
                                   Add a Real-Debrid token in Settings to download
@@ -1053,35 +1088,88 @@ export default function GameDetailModal({
                           </button>
                         );
                       }
-                      const primaryMirror = readyMirror || romMirrors[0];
+
+                      if (webHosterMirror) {
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              playClick();
+                              window.open(webHosterMirror.direct_url, '_blank', 'noopener,noreferrer');
+                            }}
+                            className="flex items-center justify-between p-4 rounded-2xl bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-400 hover:to-indigo-500 text-white font-bold transition-all shadow-lg hover:scale-[1.02] active:scale-98 cursor-pointer"
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className="w-10 h-10 rounded-xl bg-black/25 flex items-center justify-center">
+                                <ExternalLink className="w-5 h-5 text-white" />
+                              </div>
+                              <div className="text-left">
+                                <div className="text-sm font-black tracking-wide">
+                                  {`Open Web Mirror (${webHosterMirror.source_name})`}
+                                </div>
+                                <div className="text-[11px] text-white/80 font-semibold">
+                                  {webHosterMirror.quality || 'Free Web Hoster • Opens in browser'}
+                                </div>
+                              </div>
+                            </div>
+                            <span className="text-xs bg-black/25 px-2 py-1 rounded-md uppercase font-mono">
+                              {webHosterMirror?.format || game.rom_format || 'WEB'}
+                            </span>
+                          </button>
+                        );
+                      }
+
+                      if (loadingMirrors) {
+                        return (
+                          <button
+                            type="button"
+                            disabled
+                            className="flex items-center justify-between p-4 rounded-2xl bg-slate-800/80 border border-cyan-500/30 text-cyan-200 font-bold opacity-85 cursor-wait"
+                          >
+                            <div className="flex items-center gap-3">
+                              <div className="w-10 h-10 rounded-xl bg-cyan-500/15 flex items-center justify-center">
+                                <RefreshCw className="w-5 h-5 text-cyan-400 animate-spin" />
+                              </div>
+                              <div className="text-left">
+                                <div className="text-sm font-black tracking-wide">
+                                  Searching Mirrors...
+                                </div>
+                                <div className="text-[11px] text-slate-400 font-semibold">
+                                  Resolving exact-game mirrors...
+                                </div>
+                              </div>
+                            </div>
+                            <span className="text-xs bg-black/30 px-2 py-1 rounded-md uppercase font-mono">
+                              {game.rom_format || 'ROM'}
+                            </span>
+                          </button>
+                        );
+                      }
+
                       return (
                         <button
+                          type="button"
                           onClick={() => {
-                            if (primaryMirror) {
-                              handleDownloadMirror(primaryMirror);
-                            } else {
-                              onStartDownload(game, 'direct', null, null, null, selectedCloudTarget);
-                            }
+                            playClick();
+                            setModalTab('sources');
                           }}
-                          className="flex items-center justify-between p-4 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-black font-bold transition-all shadow-glow-cyan hover:scale-[1.02] active:scale-98 cursor-pointer"
+                          className="flex items-center justify-between p-4 rounded-2xl bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-cyan-500/40 text-slate-200 font-bold transition-all cursor-pointer"
                         >
                           <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 rounded-xl bg-black/20 flex items-center justify-center">
-                              <Download className="w-5 h-5 text-black" />
+                            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
+                              <AlertCircle className="w-5 h-5 text-amber-400" />
                             </div>
                             <div className="text-left">
                               <div className="text-sm font-black tracking-wide">
-                                {primaryMirror ? `Download ROM (${primaryMirror.source_name})` : 'Download ROM File'}
+                                No Verified Mirrors Found Yet
                               </div>
-                              <div className="text-[11px] text-black/80 font-semibold">
-                                {primaryMirror
-                                  ? `${primaryMirror.quality} • ${primaryMirror.file_size_mb > 0 ? formatModalSize(primaryMirror.file_size_mb) : 'Ready In-App'}`
-                                  : (loadingMirrors ? 'Resolving exact-game mirrors...' : `Direct Preservation CDN • ${formatModalSize(game.file_size_mb)}`)}
+                              <div className="text-[11px] text-slate-400 font-semibold">
+                                Catalog entry only • Scrape a source or paste a link below
                               </div>
                             </div>
                           </div>
-                          <span className="text-xs bg-black/20 px-2 py-1 rounded-md uppercase font-mono">
-                            {primaryMirror?.format || game.rom_format || 'ROM'}
+                          <span className="text-xs bg-black/30 px-2 py-1 rounded-md uppercase font-mono text-slate-300">
+                            {game.rom_format || 'ROM'}
                           </span>
                         </button>
                       );
@@ -1169,6 +1257,9 @@ export default function GameDetailModal({
                           { id: 'direct', label: `${t('detail.tabDirect')} (${(mirrorGroups.direct || []).length})` },
                           { id: 'rd_only', label: `${t('detail.tabRd')} (${(mirrorGroups.rd_only || []).length})` },
                           { id: 'torrents', label: `${t('detail.tabTorrents')} (${(mirrorGroups.torrents || []).length})` },
+                          ...((mirrorGroups.web_hosters || []).length > 0
+                            ? [{ id: 'web_hosters', label: `Web Hosters (${mirrorGroups.web_hosters.length})` }]
+                            : []),
                         ].map((tab) => (
                           <button
                             key={tab.id}
@@ -1284,7 +1375,19 @@ export default function GameDetailModal({
                             </div>
                           </div>
 
-                          {mirror.requires_realdebrid && !realdebridActive ? (
+                          {mirror.is_web_hoster ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                playClick();
+                                window.open(mirror.direct_url, '_blank', 'noopener,noreferrer');
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/40 font-bold text-xs flex items-center gap-1.5 transition-all shrink-0 cursor-pointer"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Open Hoster</span>
+                            </button>
+                          ) : mirror.requires_realdebrid && !realdebridActive ? (
                             <button
                               type="button"
                               onClick={() => {

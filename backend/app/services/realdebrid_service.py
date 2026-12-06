@@ -29,6 +29,20 @@ DEBRID_HOSTER_DOMAINS = (
     "send.now",
 )
 
+FREE_WEB_HOSTER_DOMAINS = (
+    "buzzheavier.com",
+    "bzzhr.co",
+    "vikingfile.com",
+    "akirabox.com",
+    "gofile.io",
+    "pixeldrain.com",
+    "qiwi.gg",
+    "workupload.com",
+    "ranoz.gg",
+    "rootz.so",
+    "swisstransfer.com",
+)
+
 _NON_GAME_EXTENSIONS = (
     ".txt", ".nfo", ".url", ".jpg", ".jpeg", ".png", ".gif", ".sfv", ".md5", ".srt", ".sub",
 )
@@ -97,6 +111,14 @@ def is_hoster_url(url: str) -> bool:
         return False
     domains = get_supported_hoster_domains()
     return any(host == dom or host.endswith(f".{dom}") for dom in domains)
+
+
+def is_free_web_hoster_url(url: str) -> bool:
+    """Returns True for known free file hosters openable in the browser."""
+    host = (urllib.parse.urlparse(url or "").netloc or "").lower().split(":")[0]
+    if not host or _is_blocked_non_file_domain(host):
+        return False
+    return any(host == dom or host.endswith(f".{dom}") for dom in FREE_WEB_HOSTER_DOMAINS)
 
 
 async def refresh_supported_hoster_domains(api_key: Optional[str] = None) -> List[str]:
@@ -353,7 +375,7 @@ async def check_hoster_link(url: str) -> Dict[str, Any]:
             if resp.status_code == 200:
                 data = resp.json() if resp.content else {}
                 if int(data.get("supported", 1) or 0) == 0:
-                    res_out = {"status": "dead", "reason": "unsupported_hoster"}
+                    res_out = {"status": "unsupported", "reason": "unsupported_hoster"}
                 else:
                     res_out = {
                         "status": "ok",

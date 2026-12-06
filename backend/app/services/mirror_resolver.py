@@ -14,6 +14,7 @@ from ..database import get_db_connection
 from .realdebrid_service import (
     DEBRID_HOSTER_DOMAINS,
     check_hoster_link,
+    is_free_web_hoster_url,
     is_hoster_url,
     is_realdebrid_active,
 )
@@ -1297,7 +1298,9 @@ def _extract_hoster_links(
         lh = html.unescape((raw_href or "").strip())
         if not lh.startswith("http") or lh in seen_dl:
             return False
-        if not is_hoster_url(lh):
+        is_rd_hoster = is_hoster_url(lh)
+        is_free_web = (not is_rd_hoster) and is_free_web_hoster_url(lh)
+        if not is_rd_hoster and not is_free_web:
             return False
         seen_dl.add(lh)
 
@@ -1307,10 +1310,20 @@ def _extract_hoster_links(
         fname_part = f"_Part{part_num}" if part_num is not None else ""
         role = _infer_release_role(f"{post_title} [{stream_type}]", source_label, context_txt)
 
-        is_direct = rd_active
-        badge = f"⚡ REAL-DEBRID • {stream_type.upper()}" if rd_active else f"🌐 {stream_type.upper()}"
-        if part_num is not None:
-            badge = f"{badge} P{part_num}"
+        if is_free_web:
+            is_direct = False
+            badge = f"🌐 WEB HOSTER • {stream_type.upper()}"
+            if part_num is not None:
+                badge = f"{badge} P{part_num}"
+            badge_color = "purple"
+            quality = f"{platform} {stream_type} (Free Web Hoster • Browser)"
+        else:
+            is_direct = rd_active
+            badge = f"⚡ REAL-DEBRID • {stream_type.upper()}" if rd_active else f"🌐 {stream_type.upper()}"
+            if part_num is not None:
+                badge = f"{badge} P{part_num}"
+            badge_color = "cyan" if rd_active else "purple"
+            quality = f"{platform} {stream_type} ({'Real-Debrid Ready' if rd_active else 'Web Hoster'})"
 
         extracted.append({
             "title": f"{post_title} [{stream_type}]{part_suffix}",
@@ -1319,12 +1332,13 @@ def _extract_hoster_links(
             "direct_url": lh,
             "source_id": source_id,
             "source_name": f"{source_label} [{stream_type}]",
-            "quality": f"{platform} {stream_type} ({'Real-Debrid Ready' if rd_active else 'Web Hoster'})",
+            "quality": quality,
             "file_size_mb": 0.0,
             "is_direct_downloadable": is_direct,
+            "is_web_hoster": is_free_web,
             "page_url": post_url,
             "badge": badge,
-            "badge_color": "cyan" if rd_active else "purple",
+            "badge_color": badge_color,
             "part_number": part_num,
             "release_role": role,
         })
@@ -1435,6 +1449,7 @@ def _rank_mirrors(streams: List[Dict[str, Any]], clean_q: str, rd_active: bool) 
         is_direct_val = bool(s.get("is_direct"))
         is_rd = bool(s.get("is_realdebrid"))
         requires_rd = bool(s.get("requires_realdebrid"))
+        is_web = bool(s.get("is_web_hoster"))
         is_tor = bool(s.get("is_torrent")) or s.get("format") in ("MAGNET", "TORRENT") or str(s.get("direct_url")).startswith("magnet:")
 
         if rd_active:
@@ -1446,9 +1461,11 @@ def _rank_mirrors(streams: List[Dict[str, Any]], clean_q: str, rd_active: bool) 
                 return (2, title_bucket, match_neg, 0 if speed_verified else 1, -speed_mbps, latency_ms, part_rank)
             if is_tor:
                 return (3, title_bucket, match_neg, -peers, src_prio, 0, 0)
+            if is_web:
+                return (5, title_bucket, match_neg, part_rank, src_prio, 0, 0)
             return (4, title_bucket, match_neg, src_prio, 0, 0, 0)
 
-        if is_direct_val and not is_tor and not requires_rd:
+        if is_direct_val and not is_tor and not requires_rd and not is_web:
             return (0, title_bucket, match_neg, 0 if speed_verified else 1, -speed_mbps, latency_ms, part_rank)
         if is_tor and (seeders > 0 or peers > 0):
             return (1, title_bucket, match_neg, -seeders, -peers, part_rank, src_prio)
@@ -1456,7 +1473,9 @@ def _rank_mirrors(streams: List[Dict[str, Any]], clean_q: str, rd_active: bool) 
             return (2, title_bucket, match_neg, -peers, src_prio, 0, 0)
         if requires_rd:
             return (3, title_bucket, match_neg, part_rank, src_prio, 0, 0)
-        return (4, title_bucket, match_neg, src_prio, 0, 0, 0)
+        if is_web:
+            return (4, title_bucket, match_neg, part_rank, src_prio, 0, 0)
+        return (5, title_bucket, match_neg, src_prio, 0, 0, 0)
 
     ordered = sorted(streams, key=sort_key)
     for idx, s in enumerate(ordered):
@@ -1791,7 +1810,7 @@ class MirrorResolver:
                                         sub_seen.add(sub_href)
                                         s_txt = sla.get_text(" ", strip=True)
                                         s_low = s_txt.lower()
-                                        prio = 0 if any(kw in s_low for kw in ("1fichier", "mega", "mediafire", "gofile", "pixeldrain", "datanodes", "send")) else 1
+                                        prio = 0 if any(kw in s_low for kw in ("1fichier", "mega", "mediafire", "gofile", "pixeldrain", "datanodes", "send", "buzzheavier", "vikingfile", "akirabox", "qiwi")) else 1
                                         sub_candidates.append((prio, sub_href, s_txt))
 
                                 sub_candidates.sort(key=lambda x: x[0])
@@ -2764,15 +2783,16 @@ class MirrorResolver:
                 if not matched_ok:
                     continue
 
+                is_web_hoster = bool(item.get("is_web_hoster"))
                 is_torrent = "magnet:" in str(d_url) or str(d_url).lower().endswith(".torrent")
                 if is_torrent and torrent_mode == "off":
                     continue
-                is_hoster = is_hoster_url(str(d_url))
-                is_direct = bool(item.get("is_direct_downloadable", True))
+                is_hoster = is_hoster_url(str(d_url)) and not is_web_hoster
+                is_direct = bool(item.get("is_direct_downloadable", True)) and not is_web_hoster
                 is_realdebrid = False
 
-                # Filter out non-downloadable raw HTML webpages so downloads never fetch HTML
-                if not is_direct and not is_hoster and not is_torrent:
+                # Filter out non-downloadable raw HTML webpages unless it is a recognized free web file hoster
+                if not is_direct and not is_hoster and not is_torrent and not is_web_hoster:
                     continue
 
                 seen_urls.add(d_url)
@@ -2856,7 +2876,7 @@ class MirrorResolver:
                         quality = f"{quality} • Real-Debrid"
 
                 rd_locked_torrent = bool(is_torrent and torrent_mode == "rd_only" and not rd_active)
-                is_downloadable = bool(is_direct or is_realdebrid or (is_torrent and not rd_locked_torrent))
+                is_downloadable = bool((is_direct or is_realdebrid or (is_torrent and not rd_locked_torrent)) and not is_web_hoster)
                 part_num = item.get("part_number") or _extract_part_number(f"{cand_title} {cand_filename}", str(d_url))
                 role = item.get("release_role") or _infer_release_role(cand_title, src_name, cand_filename)
                 all_streams.append({
@@ -2872,8 +2892,9 @@ class MirrorResolver:
                     "file_size_mb": size_mb,
                     "is_direct": is_direct,
                     "is_realdebrid": is_realdebrid,
-                    "requires_realdebrid": bool((is_hoster and not rd_active and not is_torrent and not is_direct) or rd_locked_torrent),
+                    "requires_realdebrid": bool((is_hoster and not rd_active and not is_torrent and not is_direct and not is_web_hoster) or rd_locked_torrent),
                     "is_downloadable": is_downloadable,
+                    "is_web_hoster": is_web_hoster,
                     "is_torrent": is_torrent,
                     "match_score": round(float(item.get("match_score") or match_score), 3),
                     "speed_mbps": 0.0,
@@ -2947,6 +2968,15 @@ class MirrorResolver:
                     st = c_res.get("status")
                     if st == "dead":
                         dead_urls.add(s["direct_url"])
+                    elif st == "unsupported":
+                        s["is_realdebrid"] = False
+                        s["is_direct"] = False
+                        s["is_downloadable"] = False
+                        s["requires_realdebrid"] = False
+                        s["is_web_hoster"] = True
+                        s["badge_color"] = "purple"
+                        s["badge"] = f"🌐 WEB HOSTER • {s.get('format') or 'ROM'}"
+                        s["quality"] = f"{platform} Web Hoster (Open in Browser)"
                     elif st == "ok":
                         s["speed_verified"] = True
                         fsize = int(c_res.get("filesize") or 0)
@@ -3084,7 +3114,7 @@ def build_release_bundles(
         src_id = str(m.get("source_id") or "").strip()
         if not src_id or src_id == "catalog":
             continue
-        if not m.get("is_downloadable") or m.get("requires_realdebrid"):
+        if not m.get("is_downloadable") or m.get("requires_realdebrid") or m.get("is_web_hoster"):
             continue
         eff_b_plat = "Switch" if (is_sw2_exclusive and src_id in switch_family_ids) else platform
         if _platform_conflicts(

@@ -1327,15 +1327,6 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
     platform = row["platform"]
     mirrors = await mirror_resolver.get_rom_mirrors(title, platform, source_id=source_id)
 
-    # If the first mirror has a verified non-zero file size, update the game's file_size_mb
-    if mirrors and mirrors[0].get("file_size_mb", 0) > 0:
-        real_sz = float(mirrors[0]["file_size_mb"])
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("UPDATE games SET file_size_mb = ? WHERE id = ?", (real_sz, game_id))
-        conn.commit()
-        conn.close()
-
     # If the catalog has a non-conflicting direct URL not already in mirrors, include as fallback
     from ..services.mirror_resolver import _has_positive_platform_evidence, _platform_conflicts
     cat_url = row["direct_download_url"]
@@ -1365,20 +1356,41 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
                 "rank": len(mirrors) + 1
             })
 
+    # Update verified file_size_mb or clear stale cached sizes when 0 valid mirrors exist
+    resolved_file_size_mb = float(row["file_size_mb"] or 0.0)
+    best_mirror_sz = next((float(m.get("file_size_mb") or 0.0) for m in mirrors if float(m.get("file_size_mb") or 0.0) > 0), 0.0)
+    if best_mirror_sz > 0:
+        resolved_file_size_mb = best_mirror_sz
+        if abs(best_mirror_sz - float(row["file_size_mb"] or 0.0)) > 0.01:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("UPDATE games SET file_size_mb = ? WHERE id = ?", (best_mirror_sz, game_id))
+            conn.commit()
+            conn.close()
+    elif not source_id and not mirrors and resolved_file_size_mb > 0:
+        resolved_file_size_mb = 0.0
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("UPDATE games SET file_size_mb = 0.0 WHERE id = ?", (game_id,))
+        conn.commit()
+        conn.close()
+
     rd_active = is_realdebrid_active()
     rd_unlocked = sum(1 for m in mirrors if m.get("is_realdebrid"))
     bundles = build_release_bundles(mirrors, title, platform) if not source_id else []
     from ..services.torrent_policy import get_torrent_mode
     torrent_mode = get_torrent_mode()
     source_groups = {
-        "direct": [m for m in mirrors if m.get("is_direct") and not m.get("is_realdebrid") and not m.get("is_torrent")],
+        "direct": [m for m in mirrors if m.get("is_direct") and not m.get("is_realdebrid") and not m.get("is_torrent") and not m.get("is_web_hoster")],
         "rd_only": [m for m in mirrors if m.get("is_realdebrid") or m.get("requires_realdebrid")],
         "torrents": [m for m in mirrors if m.get("is_torrent")],
+        "web_hosters": [m for m in mirrors if m.get("is_web_hoster")],
     }
     return {
         "game_id": game_id,
         "title": title,
         "platform": platform,
+        "file_size_mb": resolved_file_size_mb,
         "total_mirrors": len(mirrors),
         "mirrors": mirrors,
         "total_streams": len(mirrors),

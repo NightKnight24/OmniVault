@@ -127,7 +127,7 @@ export default function HeroBanner({ game, onSelectGame, onQuickDownload }) {
               className="flex items-center gap-2 px-5 py-3 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700 text-slate-100 font-semibold text-sm transition-all hover:scale-105 active:scale-95 cursor-pointer"
             >
               <Download className="w-4 h-4 text-cyan-400" />
-              <span>Direct ROM Download ({formatSize(game.file_size_mb)})</span>
+              <span>{game.file_size_mb > 0 ? `Direct ROM Download (${formatSize(game.file_size_mb)})` : 'Direct ROM Download'}</span>
             </button>
           </div>
         </div>

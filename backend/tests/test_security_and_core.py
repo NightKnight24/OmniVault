@@ -1233,6 +1233,133 @@ class SecurityAndCoreTests(unittest.TestCase):
             self.assertEqual(res_nup[0]["direct_url"], "https://send.now/koouzfe55kg1")
             self.assertTrue(res_nup[0]["filename"].endswith(".nup"))
 
+    def test_web_hoster_preservation_and_stale_size_cleanup(self):
+        from bs4 import BeautifulSoup
+        from app.services.mirror_resolver import _extract_hoster_links
+
+        # 1. check_hoster_link returns 'unsupported' (not 'dead') when RD reports supported=0
+        class FakeRDResp:
+            status_code = 200
+            content = b'{"supported": 0}'
+            def json(self):
+                return {"supported": 0}
+
+        class FakeRDClient:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def post(self, *args, **kwargs):
+                return FakeRDResp()
+
+        with (
+            patch("app.services.realdebrid_service._get_rd_credentials", return_value={"enabled": True, "api_key": "testkey"}),
+            patch("app.services.realdebrid_service.httpx.AsyncClient", return_value=FakeRDClient()),
+        ):
+            chk = asyncio.run(rd_svc.check_hoster_link("https://buzzheavier.com/abc123"))
+        self.assertEqual(chk.get("status"), "unsupported")
+
+        # 2. _extract_hoster_links surfaces buzzheavier/vikingfile as is_web_hoster=True, excluded from bundles
+        soup = BeautifulSoup(
+            "<div><a href='https://buzzheavier.com/mkwswitch2'>Base NSP Buzzheavier</a>"
+            "<a href='https://vikingfile.com/f/mkwupd'>Update 1.1 Viking</a></div>",
+            "html.parser",
+        )
+        with patch("app.services.mirror_resolver.is_realdebrid_active", return_value=True):
+            extracted = _extract_hoster_links(
+                soup,
+                post_title="Mario Kart World",
+                post_url="https://example.org/mkw/",
+                platform="Switch2",
+                source_id="src-wh",
+                source_label="HosterSrc",
+                limit=5,
+            )
+        self.assertEqual(len(extracted), 2)
+        self.assertTrue(all(item.get("is_web_hoster") for item in extracted))
+        self.assertTrue(all(item.get("is_direct_downloadable") is False for item in extracted))
+
+        # 3. _check_rd_batch demotes unsupported RD hoster links to web_hoster instead of deleting them,
+        # and build_release_bundles excludes non-downloadable web hosters
+        fake_src = {
+            "id": "src-wh",
+            "name": "HosterSrc",
+            "url": "https://example.org",
+            "adapter": "wp_hoster",
+            "platforms": ["Switch2"],
+            "supports_direct_download": False,
+            "priority": 10,
+            "config": {},
+        }
+        fake_items = [
+            *extracted,
+            {
+                "title": "Mario Kart World [Base Game NSP]",
+                "platform": "Switch2",
+                "filename": "Mario_Kart_World_Base.nsp",
+                "direct_url": "https://pixeldrain.com/u/fake999",
+                "source_id": "src-wh",
+                "source_name": "HosterSrc [Base Game NSP]",
+                "is_direct_downloadable": True,
+                "is_web_hoster": False,
+                "match_score": 1.0,
+                "release_role": "base",
+            },
+        ]
+        with (
+            patch("app.services.mirror_resolver.list_mirror_sources", return_value=[fake_src]),
+            patch("app.services.mirror_resolver.is_realdebrid_active", return_value=True),
+            patch("app.services.mirror_resolver.get_torrent_mode", return_value="rd_only"),
+            patch.object(mirror_resolver, "scrape_source", return_value=fake_items),
+            patch("app.services.mirror_resolver.check_hoster_link", return_value={"status": "unsupported", "reason": "unsupported_hoster"}),
+            patch("app.scrapers.providers.manager.get_active_provider_instances", return_value=[]),
+        ):
+            resolved = asyncio.run(mirror_resolver.get_rom_mirrors("Mario Kart World", "Switch2"))
+        self.assertEqual(len(resolved), 3)
+        self.assertTrue(all(m.get("is_web_hoster") for m in resolved))
+        self.assertEqual(build_release_bundles(resolved, "Mario Kart World", "Switch2"), [])
+
+        # 4. get_game_mirrors clears stale DB file_size_mb when 0 mirrors match and exposes source_groups['web_hosters']
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+            tmp_db = tf.name
+        try:
+            conn = sqlite3.connect(tmp_db)
+            conn.row_factory = sqlite3.Row
+            conn.execute(
+                """CREATE TABLE games (
+                    id TEXT PRIMARY KEY, title TEXT, platform TEXT,
+                    direct_download_url TEXT, magnet_uri TEXT,
+                    file_size_mb REAL, rom_format TEXT
+                )"""
+            )
+            conn.execute(
+                "INSERT INTO games VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("sw2-ff7r", "Final Fantasy VII Rebirth", "Switch2", None, None, 152693.18, "nsp"),
+            )
+            conn.commit()
+            conn.close()
+
+            def _open_tmp():
+                c = sqlite3.connect(tmp_db)
+                c.row_factory = sqlite3.Row
+                return c
+
+            with (
+                patch("app.routers.games.get_db_connection", side_effect=_open_tmp),
+                patch.object(mirror_resolver, "get_rom_mirrors", return_value=[]),
+            ):
+                resp_empty = asyncio.run(games_router.get_game_mirrors("sw2-ff7r", source_id=None))
+            self.assertEqual(resp_empty["total_mirrors"], 0)
+            self.assertEqual(resp_empty["file_size_mb"], 0.0)
+            self.assertEqual(resp_empty["source_groups"]["web_hosters"], [])
+            chk_conn = sqlite3.connect(tmp_db)
+            row_sz = chk_conn.execute("SELECT file_size_mb FROM games WHERE id = 'sw2-ff7r'").fetchone()[0]
+            chk_conn.close()
+            self.assertEqual(row_sz, 0.0)
+        finally:
+            if Path(tmp_db).exists():
+                Path(tmp_db).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

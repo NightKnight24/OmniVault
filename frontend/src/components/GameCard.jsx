@@ -205,7 +205,9 @@ export default function GameCard({ game, onSelect, onQuickDownload, onToggleFavo
         {/* Bottom Actions Bar */}
         <div className="flex items-center justify-between pt-2.5 border-t border-white/5">
           <span className="text-[11px] font-semibold text-slate-400">
-            {formatSize(game.file_size_mb)} • {game.rom_format || 'ROM'}
+            {game.file_size_mb > 0
+              ? `${formatSize(game.file_size_mb)} • ${game.rom_format || 'ROM'}`
+              : String(game.rom_format || 'ROM').toUpperCase()}
           </span>
 
           <button
