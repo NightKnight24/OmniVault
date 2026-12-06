@@ -15,6 +15,7 @@ from ..database import get_db_connection
 ACTIVE_TASKS: Dict[str, asyncio.Task] = {}
 DOWNLOAD_STATES: Dict[str, Dict[str, Any]] = {}
 DOWNLOAD_QUEUE: List[Dict[str, Any]] = []
+PART_GROUPS: Dict[str, Dict[str, Any]] = {}
 CURRENT_DOWNLOAD_ID: Optional[str] = None
 QUEUE_PAUSED: bool = False
 QUEUE_EVENT: Optional[asyncio.Event] = None
@@ -106,40 +107,213 @@ def _bundle_size(path: Path) -> int:
         return 0
 
 
+def is_multipart_archive_path(path: Path) -> Tuple[bool, Optional[int]]:
+    """Detects split archive volume filenames (.partN.rar, .7z.001, .r00, etc.) and returns (is_multi, vol_number)."""
+    name = (path.name if isinstance(path, Path) else str(path)).lower()
+    m_part = re.search(r"\.part0*(\d+)\.(?:rar|zip|7z)$", name)
+    if m_part:
+        return (True, int(m_part.group(1)))
+    m_num = re.search(r"\.(?:7z|zip)\.0*(\d{3})$", name)
+    if m_num:
+        return (True, int(m_num.group(1)))
+    m_rar_old = re.search(r"\.r(\d{2})$", name)
+    if m_rar_old:
+        return (True, int(m_rar_old.group(1)) + 2)
+    return (False, None)
+
+
+def _has_sibling_archive_parts(archive_path: Path) -> bool:
+    """Checks whether Volume 2+ of a split archive exists in the same folder before extracting Volume 1."""
+    parent = archive_path.parent
+    name_low = archive_path.name.lower()
+    if re.search(r"\.part0*1\.(?:rar|zip|7z)$", name_low):
+        prefix = re.sub(r"\.part0*1\.(?:rar|zip|7z)$", "", name_low)
+        ext = Path(name_low).suffix
+        for cand in (f"{prefix}.part2{ext}", f"{prefix}.part02{ext}", f"{prefix}.part002{ext}"):
+            if (parent / cand).exists():
+                return True
+        try:
+            for p in parent.iterdir():
+                pl = p.name.lower()
+                if pl.startswith(f"{prefix}.part") and pl.endswith(ext) and pl != name_low:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    m_num = re.search(r"(\.(?:7z|zip))\.0*1$", name_low)
+    if m_num:
+        base_arc = name_low[: -len(m_num.group(0))] + m_num.group(1)
+        if (parent / f"{base_arc}.002").exists() or (parent / f"{base_arc}.0002").exists():
+            return True
+        return False
+
+    if name_low.endswith(".rar"):
+        stem = archive_path.stem
+        if (parent / f"{stem}.r00").exists() or (parent / f"{stem}.r01").exists():
+            return True
+    return False
+
+
+def _is_auto_extract_enabled() -> bool:
+    """Reads user's auto_extract preference from SQLite (defaults to True)."""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM settings WHERE key = 'auto_extract'")
+        row = cur.fetchone()
+        conn.close()
+        if row and row["value"] is not None:
+            return str(row["value"]).strip().lower() not in ("0", "false", "no", "off")
+    except Exception:
+        pass
+    return True
+
+
+def _clean_subprocess_env() -> Dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DYLD_", "PYTHON"))}
+    extra_bins = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]
+    cur_path = env.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
+    parts = [p for p in cur_path.split(os.pathsep) if p]
+    for b in reversed(extra_bins):
+        if b not in parts:
+            parts.insert(0, b)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _abort_part_group(
+    part_group_id: str,
+    failed_download_id: str,
+    failed_part_index: Optional[int],
+    reason: str,
+) -> int:
+    """
+    When any part of a multi-part Base Game / DLC / Update set fails, aborts all remaining
+    queued siblings in that group and cleans up partial already-downloaded local volume files.
+    """
+    if not part_group_id:
+        return 0
+    grp = PART_GROUPS.setdefault(part_group_id, {})
+    grp["failed"] = True
+
+    aborted_ids: List[str] = []
+    remaining_jobs: List[Dict[str, Any]] = []
+    for job in DOWNLOAD_QUEUE:
+        if job.get("part_group_id") == part_group_id and job.get("download_id") != failed_download_id:
+            aborted_ids.append(job["download_id"])
+        else:
+            remaining_jobs.append(job)
+    DOWNLOAD_QUEUE[:] = remaining_jobs
+
+    short_reason = re.sub(r"\s+", " ", str(reason or "Download failed")).strip()[:120]
+    err_msg = (
+        f"Skipped automatically: Part {failed_part_index or '?'} failed ({short_reason}). "
+        "Incomplete multi-part set prevented."
+    )
+    for aid in aborted_ids:
+        abort_state = {
+            "status": "error",
+            "speed": "0 MB/s",
+            "eta": "Aborted (incomplete parts)",
+            "error_message": err_msg,
+        }
+        if aid in DOWNLOAD_STATES:
+            DOWNLOAD_STATES[aid].update(abort_state)
+        try:
+            update_db_download(aid, abort_state)
+        except Exception:
+            pass
+
+    for raw_p in list(grp.get("completed_paths") or []):
+        try:
+            p = Path(raw_p)
+            if p.exists() and p.is_file():
+                p.unlink(missing_ok=True)
+            part_f = p.with_suffix(p.suffix + ".part")
+            if part_f.exists():
+                part_f.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    _sync_queue_positions()
+    return len(aborted_ids)
+
+
 def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> List[str]:
-    """Extracts ZIP members only after rejecting symlinks and path-traversal entries (Zip-Slip protection)."""
+    """Extracts ZIP members safely with Zip-Slip protection, disk-space precheck, and 1 MB streaming."""
     import stat
     import zipfile
 
     base = extract_dir.resolve()
+    base.mkdir(parents=True, exist_ok=True)
     extracted: List[str] = []
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        safe_members = []
-        for info in zf.infolist():
-            mode = (info.external_attr >> 16) & 0o170000
-            if mode == stat.S_IFLNK:
-                raise ValueError(f"Unsafe symlink entry in archive: {info.filename}")
-            member_name = info.filename
-            if not member_name or member_name.startswith(("/", "\\")) or ".." in Path(member_name).parts:
-                raise ValueError(f"Unsafe traversal path in archive: {member_name}")
-            target_path = (base / member_name).resolve()
-            if target_path != base and not target_path.is_relative_to(base):
-                raise ValueError(f"Archive entry escapes target directory: {member_name}")
-            safe_members.append(info)
-        for info in safe_members:
-            zf.extract(info, base)
-            extracted.append(info.filename)
+    written_files: List[Path] = []
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            safe_members = []
+            total_uncompressed = 0
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == stat.S_IFLNK:
+                    raise ValueError(f"Unsafe symlink entry in archive: {info.filename}")
+                member_name = info.filename
+                if not member_name or member_name.startswith(("/", "\\")) or ".." in Path(member_name).parts:
+                    raise ValueError(f"Unsafe traversal path in archive: {member_name}")
+                target_path = (base / member_name).resolve()
+                if target_path != base and not target_path.is_relative_to(base):
+                    raise ValueError(f"Archive entry escapes target directory: {member_name}")
+                safe_members.append((info, target_path))
+                if not info.is_dir():
+                    total_uncompressed += max(0, int(info.file_size or 0))
+
+            free_bytes = shutil.disk_usage(str(base)).free
+            if free_bytes < total_uncompressed + (256 * 1024 * 1024):
+                raise RuntimeError("Insufficient disk space to auto-extract archive")
+
+            for info, target_path in safe_members:
+                if info.is_dir():
+                    target_path.mkdir(parents=True, exist_ok=True)
+                else:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src_fh, open(target_path, "wb") as dst_fh:
+                        shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+                    written_files.append(target_path)
+                extracted.append(info.filename)
+    except Exception:
+        for wf in written_files:
+            try:
+                if wf.exists() and wf.is_file():
+                    wf.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
     return extracted
 
 
 def _safe_extract_7z(archive_path: Path, extract_dir: Path, bin_cmd: str) -> List[str]:
-    """Inspects 7z/RAR archive members with `7z l -slt` before extracting to prevent path traversal."""
+    """Inspects 7z/RAR archive members before non-interactive streaming extraction with disk-space guard."""
+    resolved_bin = bin_cmd if (bin_cmd and os.path.exists(bin_cmd)) else (shutil.which(bin_cmd or "") or "")
+    if not resolved_bin:
+        raise RuntimeError("7z binary not installed")
+
     base = extract_dir.resolve()
-    list_res = subprocess.run([bin_cmd, "l", "-slt", str(archive_path)], capture_output=True, text=True, check=False)
+    base.mkdir(parents=True, exist_ok=True)
+    clean_env = _clean_subprocess_env()
+    list_res = subprocess.run(
+        [resolved_bin, "l", "-slt", "-p", str(archive_path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env=clean_env,
+    )
     if list_res.returncode != 0:
         raise RuntimeError(f"Archive listing failed: {(list_res.stderr or list_res.stdout or '').strip()[:200]}")
 
     listed_paths: List[str] = []
+    total_uncompressed = 0
     for line in list_res.stdout.splitlines():
         if line.startswith("Path = "):
             entry = line[7:].strip()
@@ -151,104 +325,141 @@ def _safe_extract_7z(archive_path: Path, extract_dir: Path, bin_cmd: str) -> Lis
             if target != base and not target.is_relative_to(base):
                 raise ValueError(f"Archive entry escapes target directory: {entry}")
             listed_paths.append(entry)
+        elif line.startswith("Size = "):
+            sz_raw = line[7:].strip()
+            if sz_raw.isdigit():
+                total_uncompressed += int(sz_raw)
 
-    ext_res = subprocess.run([bin_cmd, "x", "-y", f"-o{base}", str(archive_path)], capture_output=True, text=True, check=False)
+    free_bytes = shutil.disk_usage(str(base)).free
+    if free_bytes < total_uncompressed + (256 * 1024 * 1024):
+        raise RuntimeError("Insufficient disk space to auto-extract archive")
+
+    ext_res = subprocess.run(
+        [resolved_bin, "x", "-y", "-bd", "-p", f"-o{base}", str(archive_path)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+        env=clean_env,
+    )
     if ext_res.returncode != 0:
         raise RuntimeError(f"Extraction failed: {(ext_res.stderr or ext_res.stdout or '').strip()[:200]}")
     return listed_paths
 
 
-def extract_and_resolve_rom_files(archive_path: Path, game_title: str = "", platform: str = "") -> List[Path]:
+def extract_and_resolve_rom_files(
+    archive_path: Path,
+    game_title: str = "",
+    platform: str = "",
+    extra_cleanup_volumes: Optional[List[Path]] = None,
+) -> List[Path]:
     """
-    Extracts .zip, .7z, or .rar archives and returns ALL extracted playable ROM files or bundles
-    (sorted Base Game first, then Update, then DLC), cleaning up redundant archives.
+    Safely extracts .zip, .7z, or .rar archives (honoring auto_extract & multi-part readiness)
+    and returns ALL extracted playable ROM files or bundles, cleaning up redundant archive volumes.
     """
-    from .mirror_resolver import _stream_part_rank
+    try:
+        from .mirror_resolver import _stream_part_rank
 
-    ext = archive_path.suffix.lower()
-    dest_dir = archive_path.parent
-    plat_up = (platform or dest_dir.name or "").upper()
-    is_folder_platform = plat_up in ("WINDOWS", "MACOS", "PS5")
+        if not archive_path.exists():
+            return [archive_path]
+        if not _is_auto_extract_enabled():
+            return [archive_path]
 
-    extract_dir = dest_dir / archive_path.stem if (is_folder_platform and ext in (".zip", ".7z", ".rar")) else dest_dir
-    if extract_dir != dest_dir:
-        extract_dir.mkdir(parents=True, exist_ok=True)
+        ext = archive_path.suffix.lower()
+        if ext not in (".zip", ".7z", ".rar"):
+            return [archive_path]
 
-    # 1. Perform extraction if archive
-    extracted_successfully = False
-    extracted_rel_paths: List[str] = []
-    if ext == ".zip":
-        try:
-            extracted_rel_paths = _safe_extract_zip(archive_path, extract_dir)
-            extracted_successfully = True
-        except Exception as ze:
-            print(f"[AutoExtract Zip Error] {ze}")
-    elif ext in (".7z", ".rar"):
-        try:
-            if sys.platform == "win32":
-                win_7z = [
-                    r"C:\OmniVault\bin\7z.exe",
-                    r"C:\Windows\System32\7z.exe",
-                    r"C:\Program Files\Python312-arm64\Scripts\7z.exe"
-                ]
-                cmd = next((c for c in win_7z if os.path.exists(c)), shutil.which("7z.exe") or shutil.which("7z") or "7z")
-            else:
-                cmd = "/opt/homebrew/bin/7z" if os.path.exists("/opt/homebrew/bin/7z") else "7z"
-            extracted_rel_paths = _safe_extract_7z(archive_path, extract_dir, cmd)
-            extracted_successfully = True
-        except Exception as se:
-            print(f"[AutoExtract 7z/rar Error] {se}")
+        is_multi, vol_num = is_multipart_archive_path(archive_path)
+        if is_multi:
+            if vol_num is None or vol_num > 1:
+                return [archive_path]
+            if not _has_sibling_archive_parts(archive_path):
+                return [archive_path]
 
-    if not extracted_successfully:
-        return [archive_path]
+        dest_dir = archive_path.parent
+        plat_up = (platform or dest_dir.name or "").upper()
+        is_folder_platform = plat_up in ("WINDOWS", "MACOS", "PS5")
 
-    # 2. Resolve extracted playable ROM files / macOS .app bundles
-    candidates: List[Tuple[Path, int]] = []
-    seen_resolved: set = set()
-    scan_root = extract_dir if is_folder_platform else dest_dir
+        extract_dir = dest_dir / archive_path.stem if is_folder_platform else dest_dir
+        if extract_dir != dest_dir:
+            extract_dir.mkdir(parents=True, exist_ok=True)
 
-    # Prefer exact extracted member paths so unrelated files in dest_dir are never picked up
-    for rel in extracted_rel_paths:
-        p = (extract_dir / rel).resolve()
-        if not p.exists():
-            continue
-        if p.is_file() and p.suffix.lower() in VALID_ROM_EXTS and not p.name.endswith(".part"):
-            if str(p) not in seen_resolved:
-                seen_resolved.add(str(p))
-                candidates.append((p, p.stat().st_size))
-
-    if not candidates:
-        now = time.time()
-        try:
-            for f in scan_root.rglob("*"):
-                if any(parent.suffix.lower() == ".app" for parent in f.parents):
-                    continue
-                if plat_up == "MACOS" and f.is_dir() and f.suffix.lower() == ".app":
-                    if f.stat().st_mtime > now - 600:
-                        candidates.append((f, _bundle_size(f)))
-                elif f.is_file() and f.suffix.lower() in VALID_ROM_EXTS and not f.name.endswith(".part"):
-                    if f.stat().st_mtime > now - 600 and f != archive_path:
-                        candidates.append((f, f.stat().st_size))
-        except Exception as e:
-            print(f"[Scan Extracted ROM Error]: {e}")
-
-    if candidates:
-        candidates.sort(key=lambda c: (_stream_part_rank(c[0].name, "", c[0].name), -c[1], c[0].name.lower()))
-        resolved_paths = [c[0] for c in candidates]
-        if all(p != archive_path and p.suffix.lower() not in (".zip", ".7z", ".rar") for p in resolved_paths):
+        extracted_successfully = False
+        extracted_rel_paths: List[str] = []
+        if ext == ".zip":
             try:
-                if archive_path.exists():
-                    archive_path.unlink()
-            except Exception as ue:
-                print(f"[Archive unlink note]: {ue}")
-        return resolved_paths
+                extracted_rel_paths = _safe_extract_zip(archive_path, extract_dir)
+                extracted_successfully = True
+            except Exception as ze:
+                print(f"[AutoExtract Zip Error] {ze}")
+        elif ext in (".7z", ".rar"):
+            try:
+                if sys.platform == "win32":
+                    win_7z = [
+                        r"C:\OmniVault\bin\7z.exe",
+                        r"C:\Windows\System32\7z.exe",
+                        r"C:\Program Files\Python312-arm64\Scripts\7z.exe"
+                    ]
+                    cmd = next((c for c in win_7z if os.path.exists(c)), shutil.which("7z.exe") or shutil.which("7z") or "7z")
+                else:
+                    cmd = "/opt/homebrew/bin/7z" if os.path.exists("/opt/homebrew/bin/7z") else (shutil.which("7z") or shutil.which("7za") or "7z")
+                extracted_rel_paths = _safe_extract_7z(archive_path, extract_dir, cmd)
+                extracted_successfully = True
+            except Exception as se:
+                print(f"[AutoExtract 7z/rar Error] {se}")
 
-    if is_folder_platform:
-        try:
-            if any(f.is_file() for f in extract_dir.rglob("*")):
-                return [extract_dir]
-        except Exception:
-            pass
+        if not extracted_successfully:
+            return [archive_path]
+
+        candidates: List[Tuple[Path, int]] = []
+        seen_resolved: set = set()
+        scan_root = extract_dir if is_folder_platform else dest_dir
+
+        for rel in extracted_rel_paths:
+            p = (extract_dir / rel).resolve()
+            if not p.exists():
+                continue
+            if p.is_file() and p.suffix.lower() in VALID_ROM_EXTS and not p.name.endswith(".part"):
+                if str(p) not in seen_resolved:
+                    seen_resolved.add(str(p))
+                    candidates.append((p, p.stat().st_size))
+
+        if not candidates:
+            now = time.time()
+            try:
+                for f in scan_root.rglob("*"):
+                    if any(parent.suffix.lower() == ".app" for parent in f.parents):
+                        continue
+                    if plat_up == "MACOS" and f.is_dir() and f.suffix.lower() == ".app":
+                        if f.stat().st_mtime > now - 600:
+                            candidates.append((f, _bundle_size(f)))
+                    elif f.is_file() and f.suffix.lower() in VALID_ROM_EXTS and not f.name.endswith(".part"):
+                        if f.stat().st_mtime > now - 600 and f != archive_path:
+                            candidates.append((f, f.stat().st_size))
+            except Exception as e:
+                print(f"[Scan Extracted ROM Error]: {e}")
+
+        if candidates:
+            candidates.sort(key=lambda c: (_stream_part_rank(c[0].name, "", c[0].name), -c[1], c[0].name.lower()))
+            resolved_paths = [c[0] for c in candidates]
+            if all(p != archive_path and p.suffix.lower() not in (".zip", ".7z", ".rar") for p in resolved_paths):
+                for vol in [archive_path] + list(extra_cleanup_volumes or []):
+                    try:
+                        if vol and Path(vol).exists() and Path(vol).is_file():
+                            Path(vol).unlink()
+                    except Exception as ue:
+                        print(f"[Archive unlink note]: {ue}")
+            return resolved_paths
+
+        if is_folder_platform:
+            try:
+                if any(f.is_file() for f in extract_dir.rglob("*")):
+                    return [extract_dir]
+            except Exception:
+                pass
+    except Exception as exc:
+        print(f"[AutoExtract Fatal Guard]: {exc}")
 
     return [archive_path]
 
@@ -423,6 +634,9 @@ async def download_torrent_worker(
     game_id: str = "",
     expected_role: Optional[str] = None,
     allow_failover: bool = True,
+    part_group_id: Optional[str] = None,
+    part_index: Optional[int] = None,
+    part_total: Optional[int] = None,
 ):
     """
     Native BitTorrent Downloader using aria2c with automatic public DHT, trackers,
@@ -460,6 +674,23 @@ async def download_torrent_worker(
             if rd_files:
                 target_id = dest_meta.get("target_id") if dest_meta else None
                 base_clean_title = re.sub(r"\s*\[(Base|Update|DLC|Backport)(?:\s+Part\s+\d+)?\]$", "", game_title or "").strip() or (game_title or "ROM")
+
+                # Assign atomic part_group_id when a Real-Debrid magnet contains split archive parts in the same role
+                role_part_groups: Dict[str, List[int]] = {}
+                for f_idx, f_entry in enumerate(rd_files):
+                    f_name = os.path.basename(f_entry.get("original_path") or f_entry.get("filename") or "")
+                    is_mp, _ = is_multipart_archive_path(Path(f_name))
+                    if is_mp:
+                        f_role = str(f_entry.get("release_role") or "base").lower()
+                        role_part_groups.setdefault(f_role, []).append(f_idx)
+                rd_group_meta: Dict[int, Tuple[str, int, int]] = {}
+                for f_role, idxs in role_part_groups.items():
+                    if len(idxs) > 1:
+                        gid_pg = f"pg-{uuid.uuid4().hex[:8]}-{f_role}"
+                        PART_GROUPS[gid_pg] = {"failed": False, "completed_paths": [], "total": len(idxs)}
+                        for p_i, orig_i in enumerate(idxs, start=1):
+                            rd_group_meta[orig_i] = (gid_pg, p_i, len(idxs))
+
                 for extra_idx, extra_file in enumerate(rd_files[1:]):
                     extra_url = str(extra_file.get("download") or "").strip()
                     if not extra_url or extra_url in seen_urls:
@@ -478,6 +709,7 @@ async def download_torrent_worker(
                         extra_url,
                         platform,
                     )
+                    pg_meta = rd_group_meta.get(extra_idx + 1)
                     queue_download(
                         game_id=game_id or "",
                         game_title=f"{base_clean_title} [{role_tag}]",
@@ -489,6 +721,9 @@ async def download_torrent_worker(
                         insert_at_index=extra_idx,
                         expected_role=extra_role,
                         allow_failover=False,
+                        part_group_id=pg_meta[0] if pg_meta else None,
+                        part_index=pg_meta[1] if pg_meta else None,
+                        part_total=pg_meta[2] if pg_meta else None,
                     )
 
                 primary_file = rd_files[0]
@@ -504,6 +739,7 @@ async def download_torrent_worker(
                     )
                     rd_dest = dest_dir / rd_name
                     seen_urls.add(rd_dl)
+                    prim_pg = rd_group_meta.get(0)
                     print(f"[Real-Debrid] Resolved cached magnet ({len(rd_files)} file(s)) -> {rd_name}")
                     return await download_file_worker(
                         download_id,
@@ -515,7 +751,10 @@ async def download_torrent_worker(
                         tried_urls=seen_urls,
                         failover_depth=failover_depth + 1,
                         expected_role=primary_file.get("release_role") or eff_role,
-                        allow_failover=allow_failover,
+                        allow_failover=False if prim_pg else allow_failover,
+                        part_group_id=prim_pg[0] if prim_pg else part_group_id,
+                        part_index=prim_pg[1] if prim_pg else part_index,
+                        part_total=prim_pg[2] if prim_pg else part_total,
                     )
         if get_torrent_mode() == "rd_only":
             raise ValueError("Torrent Mode is set to Real-Debrid Only and this magnet is not cached on Real-Debrid — P2P download blocked.")
@@ -633,8 +872,18 @@ async def download_torrent_worker(
                     f for f in dest_dir.rglob("*")
                     if f.is_file() and f.suffix.lower() in (".zip", ".7z", ".rar") and (f not in existing_files or f.stat().st_mtime > now - 600)
                 ]
+                if new_archives:
+                    ext_state = {"status": "downloading", "speed": "0 MB/s", "eta": "Extracting archive..."}
+                    if download_id in DOWNLOAD_STATES:
+                        DOWNLOAD_STATES[download_id].update(ext_state)
+                    update_db_download(download_id, ext_state)
                 for arc in new_archives:
-                    resolved_from_archives.extend(extract_and_resolve_rom_files(arc, game_title, platform))
+                    sibling_vols = [a for a in new_archives if a != arc and a.parent == arc.parent and is_multipart_archive_path(a)[0]]
+                    resolved_from_archives.extend(
+                        await asyncio.to_thread(
+                            extract_and_resolve_rom_files, arc, game_title, platform, sibling_vols or None
+                        )
+                    )
 
                 # 2. Collect ALL newly downloaded/extracted playable ROM files or .app bundles
                 candidates = []
@@ -760,6 +1009,9 @@ async def download_torrent_worker(
             except Exception as fe:
                 print(f"[Torrent Failover Error]: {fe}")
 
+        if part_group_id:
+            _abort_part_group(part_group_id, download_id, part_index, str(e))
+
         error_state = {
             "status": "error",
             "error_message": str(e) if isinstance(e, CloudUploadFatalError) else f"Torrent download failed: {str(e)}",
@@ -780,6 +1032,9 @@ async def download_file_worker(
     failover_depth: int = 0,
     expected_role: Optional[str] = None,
     allow_failover: bool = True,
+    part_group_id: Optional[str] = None,
+    part_index: Optional[int] = None,
+    part_total: Optional[int] = None,
 ):
     temp_path = dest_path.with_suffix(dest_path.suffix + ".part")
     downloaded = 0
@@ -980,8 +1235,41 @@ async def download_file_worker(
                             raise ValueError(f"Downloaded file is suspiciously small ({file_size} bytes)")
                         temp_path.rename(dest_path)
                         
-                    # Auto-extract and resolve ALL playable ROM files (supports Base + Update + DLC zips)
-                    resolved_rom_paths = extract_and_resolve_rom_files(dest_path, game_title, platform)
+                    # Defer multi-part extraction until the final part arrives; extract off the event loop
+                    is_waiting_part = bool(part_group_id and part_index is not None and part_total is not None and part_index < part_total)
+                    if part_group_id:
+                        grp = PART_GROUPS.setdefault(part_group_id, {"failed": False, "completed_paths": []})
+                        grp.setdefault("completed_paths", []).append(str(dest_path))
+
+                    if is_waiting_part:
+                        resolved_rom_paths = [dest_path]
+                    else:
+                        ext_state = {"status": "downloading", "speed": "0 MB/s", "eta": "Extracting archive..."}
+                        if download_id in DOWNLOAD_STATES:
+                            DOWNLOAD_STATES[download_id].update(ext_state)
+                        update_db_download(download_id, ext_state)
+
+                        extract_target = dest_path
+                        extra_vols: List[Path] = []
+                        if part_group_id and not PART_GROUPS.get(part_group_id, {}).get("failed"):
+                            group_paths = [Path(p) for p in PART_GROUPS.get(part_group_id, {}).get("completed_paths", []) if Path(p).exists()]
+                            mp_vols = []
+                            for gp in group_paths:
+                                is_mp, vnum = is_multipart_archive_path(gp)
+                                if is_mp:
+                                    mp_vols.append((vnum if vnum is not None else 999, gp))
+                            if len(mp_vols) > 1:
+                                mp_vols.sort(key=lambda it: it[0])
+                                extract_target = mp_vols[0][1]
+                                extra_vols = [it[1] for it in mp_vols[1:]]
+
+                        resolved_rom_paths = await asyncio.to_thread(
+                            extract_and_resolve_rom_files,
+                            extract_target,
+                            game_title,
+                            platform,
+                            extra_vols or None,
+                        )
                     final_rom_path = resolved_rom_paths[0]
                     stored_dest, display_fname = await _finalize_cloud_api_uploads_if_needed(
                         download_id, resolved_rom_paths, platform, dest_meta
@@ -990,11 +1278,14 @@ async def download_file_worker(
                         from .cloud_storage_service import schedule_cloud_mount_eviction
                         for rp in resolved_rom_paths:
                             schedule_cloud_mount_eviction(rp)
-                    eta_label = (
-                        f"Saved to {dest_meta['target_label']}"
-                        if (dest_meta and dest_meta.get("target_id") != "local")
-                        else "Complete"
-                    )
+                    if is_waiting_part and (not dest_meta or dest_meta.get("target_id") == "local"):
+                        eta_label = f"Part {part_index}/{part_total} ready (awaiting remaining parts)"
+                    else:
+                        eta_label = (
+                            f"Saved to {dest_meta['target_label']}"
+                            if (dest_meta and dest_meta.get("target_id") != "local")
+                            else "Complete"
+                        )
 
                     final_state = {
                         "status": "completed",
@@ -1111,6 +1402,9 @@ async def download_file_worker(
             except Exception as fe:
                 print(f"[Downloader Failover Error]: {fe}")
 
+        if part_group_id:
+            _abort_part_group(part_group_id, download_id, part_index, str(e))
+
         error_msg = f"{str(e)}"
         if not isinstance(e, CloudUploadFatalError) and "Primary & Mirror" not in error_msg:
             error_msg = f"{error_msg} — Hoster/CDN unavailable right now; pick another mirror in Download Sources."
@@ -1197,6 +1491,9 @@ async def _queue_worker_loop() -> None:
                 game_id=job.get("game_id") or "",
                 expected_role=job.get("expected_role"),
                 allow_failover=job.get("allow_failover", True),
+                part_group_id=job.get("part_group_id"),
+                part_index=job.get("part_index"),
+                part_total=job.get("part_total"),
             )
         else:
             coro = download_file_worker(
@@ -1208,6 +1505,9 @@ async def _queue_worker_loop() -> None:
                 dest_meta=job.get("dest_meta"),
                 expected_role=job.get("expected_role"),
                 allow_failover=job.get("allow_failover", True),
+                part_group_id=job.get("part_group_id"),
+                part_index=job.get("part_index"),
+                part_total=job.get("part_total"),
             )
 
         task = asyncio.create_task(coro)
@@ -1304,6 +1604,9 @@ def queue_download(
     insert_at_index: Optional[int] = None,
     expected_role: Optional[str] = None,
     allow_failover: bool = True,
+    part_group_id: Optional[str] = None,
+    part_index: Optional[int] = None,
+    part_total: Optional[int] = None,
 ) -> Dict[str, Any]:
     _ensure_downloads_cloud_columns()
     from .cloud_storage_service import resolve_download_destination
@@ -1367,6 +1670,9 @@ def queue_download(
         "is_torrent": is_torrent,
         "expected_role": eff_role,
         "allow_failover": allow_failover,
+        "part_group_id": part_group_id,
+        "part_index": part_index,
+        "part_total": part_total,
     }
     if insert_at_index is not None:
         clamped = max(0, min(insert_at_index, len(DOWNLOAD_QUEUE)))

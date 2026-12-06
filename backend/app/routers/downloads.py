@@ -632,7 +632,7 @@ async def start_bundle_download(payload: Dict[str, Any] = Body(...)):
     if not game:
         raise HTTPException(status_code=404, detail="Game not found")
 
-    queued_items: List[Dict[str, Any]] = []
+    prepared: List[Dict[str, Any]] = []
     seen_urls = set()
     for idx, entry in enumerate(items[:24], start=1):
         if not isinstance(entry, dict):
@@ -667,18 +667,62 @@ async def start_bundle_download(payload: Dict[str, Any] = Body(...)):
             from ..services.torrent_policy import check_torrent_download_allowed
             ok_tor, deny_msg = check_torrent_download_allowed(is_realdebrid_active())
             if not ok_tor:
-                if not queued_items and len(items) == 1:
+                if len(items) == 1:
                     raise HTTPException(status_code=400, detail=deny_msg)
                 continue
+
+        prepared.append({
+            "role": role,
+            "item_title": item_title,
+            "url": url,
+            "filename": filename,
+            "is_tor": is_tor,
+        })
+
+    if not prepared:
+        raise HTTPException(status_code=400, detail="No valid downloadable links were found in this bundle.")
+
+    import uuid as _uuid
+    from ..services.downloader import PART_GROUPS
+
+    role_counts: Dict[str, int] = {}
+    for p_item in prepared:
+        r_key = p_item["role"]
+        role_counts[r_key] = role_counts.get(r_key, 0) + 1
+
+    group_by_role: Dict[str, Tuple[str, int]] = {}
+    for r_key, cnt in role_counts.items():
+        if cnt > 1:
+            pg_id = f"pg-{_uuid.uuid4().hex[:8]}-{r_key}"
+            PART_GROUPS[pg_id] = {"failed": False, "completed_paths": [], "total": cnt}
+            group_by_role[r_key] = (pg_id, cnt)
+
+    role_progress: Dict[str, int] = {}
+    queued_items: List[Dict[str, Any]] = []
+    for p_item in prepared:
+        r_key = p_item["role"]
+        pg_info = group_by_role.get(r_key)
+        pg_id = pg_info[0] if pg_info else None
+        pg_total = pg_info[1] if pg_info else None
+        pg_idx = None
+        if pg_id:
+            role_progress[r_key] = role_progress.get(r_key, 0) + 1
+            pg_idx = role_progress[r_key]
+
         try:
             q_item = queue_download(
                 game_id=game["id"],
-                game_title=item_title,
+                game_title=p_item["item_title"],
                 platform=game["platform"],
-                url=url,
-                filename=filename,
-                download_type="torrent" if is_tor else "direct",
+                url=p_item["url"],
+                filename=p_item["filename"],
+                download_type="torrent" if p_item["is_tor"] else "direct",
                 destination_target=destination_target,
+                expected_role=r_key,
+                allow_failover=not bool(pg_id),
+                part_group_id=pg_id,
+                part_index=pg_idx,
+                part_total=pg_total,
             )
             queued_items.append(q_item)
         except ValueError as ve:
@@ -857,7 +901,7 @@ def extract_rom_archive(payload: Dict[str, Any] = Body(...)):
             "files": extracted_files[:10],
             "directory": str(parent)
         }
-    except ValueError as ve:
+    except (ValueError, RuntimeError) as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except HTTPException:
         raise

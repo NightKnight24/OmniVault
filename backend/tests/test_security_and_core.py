@@ -28,7 +28,9 @@ from app.routers.covers import _detect_verified_image
 from app.scrapers.providers.stremio_addon_provider import StremioAddonProvider
 from app.scrapers.providers.torznab_provider import TorznabSearchProvider
 from app.services import cloud_storage_service as cloud_svc
+from app.services import downloader as dl_svc
 from app.services import realdebrid_service as rd_svc
+from app.services import thegamesdb_service as tgdb_svc
 from app.services.downloader import (
     _is_valid_failover_candidate,
     _safe_extract_zip,
@@ -668,6 +670,107 @@ class SecurityAndCoreTests(unittest.TestCase):
             resolved = extract_and_resolve_rom_files(zip_path, "Metroid", "Switch2")
             self.assertEqual([p.name for p in resolved], ["Metroid [Base].nsp", "Metroid [UPD v1.1].nsp", "Metroid [DLC].nsp"])
             self.assertFalse(zip_path.exists())
+
+    def test_multipart_archive_detection_and_safe_extraction(self):
+        self.assertEqual(dl_svc.is_multipart_archive_path(Path("Game.part1.rar")), (True, 1))
+        self.assertEqual(dl_svc.is_multipart_archive_path(Path("Game.part02.rar")), (True, 2))
+        self.assertEqual(dl_svc.is_multipart_archive_path(Path("Game.7z.001")), (True, 1))
+        self.assertEqual(dl_svc.is_multipart_archive_path(Path("Game.r00")), (True, 2))
+        self.assertEqual(dl_svc.is_multipart_archive_path(Path("NormalGame.zip")), (False, None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Missing sibling part2 -> returns [archive_path] cleanly without crashing
+            part1 = tmp_dir / "Metroid.part1.rar"
+            part1.write_bytes(b"NOT_EXTRACTED")
+            self.assertEqual(extract_and_resolve_rom_files(part1, "Metroid", "Switch2"), [part1])
+
+            # Corrupt zip -> returns [corrupt_zip] cleanly without raising
+            bad_zip = tmp_dir / "Corrupt.zip"
+            bad_zip.write_bytes(b"not a zip archive")
+            self.assertEqual(extract_and_resolve_rom_files(bad_zip, "Corrupt", "SNES"), [bad_zip])
+
+    def test_multipart_group_abort_on_part_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1_file = Path(tmp) / "Game.part1.rar"
+            p1_file.write_bytes(b"PART1DATA")
+
+            saved_queue = list(dl_svc.DOWNLOAD_QUEUE)
+            saved_states = dict(dl_svc.DOWNLOAD_STATES)
+            saved_groups = dict(dl_svc.PART_GROUPS)
+            updated_db_rows = []
+            try:
+                pg_id = "pg-test-base"
+                dl_svc.PART_GROUPS[pg_id] = {"failed": False, "completed_paths": [str(p1_file)], "total": 3}
+                dl_svc.DOWNLOAD_QUEUE[:] = [
+                    {"download_id": "d3", "part_group_id": pg_id, "game_title": "Game [Base Part 3]"},
+                    {"download_id": "other", "part_group_id": None, "game_title": "Unrelated Game"},
+                ]
+                dl_svc.DOWNLOAD_STATES["d3"] = {"id": "d3", "status": "queued", "eta": "Queued"}
+                dl_svc.DOWNLOAD_STATES["other"] = {"id": "other", "status": "queued", "eta": "Queued"}
+
+                with patch.object(dl_svc, "update_db_download", side_effect=lambda did, flds: updated_db_rows.append((did, dict(flds)))):
+                    aborted = dl_svc._abort_part_group(pg_id, "d2", 2, "HTTP 404")
+
+                self.assertEqual(aborted, 1)
+                self.assertTrue(dl_svc.PART_GROUPS[pg_id]["failed"])
+                self.assertEqual([j["download_id"] for j in dl_svc.DOWNLOAD_QUEUE], ["other"])
+                self.assertEqual(dl_svc.DOWNLOAD_STATES["d3"]["status"], "error")
+                self.assertIn("Part 2 failed", dl_svc.DOWNLOAD_STATES["d3"]["error_message"])
+                self.assertFalse(p1_file.exists())
+                self.assertEqual(len(updated_db_rows), 1)
+                self.assertEqual(updated_db_rows[0][0], "d3")
+            finally:
+                dl_svc.DOWNLOAD_QUEUE[:] = saved_queue
+                dl_svc.DOWNLOAD_STATES.clear()
+                dl_svc.DOWNLOAD_STATES.update(saved_states)
+                dl_svc.PART_GROUPS.clear()
+                dl_svc.PART_GROUPS.update(saved_groups)
+
+    def test_tgdb_live_web_parsers_and_platform_mapping(self):
+        tgdb_svc._PLATFORM_NAME_REVERSE_CACHE = None
+        self.assertEqual(tgdb_svc._resolve_platform_from_tgdb_name("Nintendo Switch 2"), ("Switch2", "Nintendo Switch 2"))
+        self.assertEqual(tgdb_svc._resolve_platform_from_tgdb_name("Sony Playstation 5"), ("PS5", "PlayStation 5"))
+        self.assertEqual(tgdb_svc._resolve_platform_from_tgdb_name("PC"), ("Windows", "Windows (PC)"))
+        self.assertEqual(tgdb_svc._resolve_platform_from_tgdb_name("Mac OS"), ("macOS", "macOS"))
+
+        list_html = """
+        <a href="./game.php?id=144478">
+          <div class="card">
+            <img src="https://cdn.thegamesdb.net/images/thumb/boxart/front/144478-1.jpg">
+            <div class="card-footer">
+              <p>Metroid Prime 4: Beyond</p>
+              <p>NTSC</p>
+              <p>2026-12-04</p>
+              <p class="text-muted">Nintendo Switch 2</p>
+            </div>
+          </div>
+        </a>
+        """
+        list_parsed = tgdb_svc._parse_tgdb_list_games_html(list_html)
+        self.assertEqual(len(list_parsed), 1)
+        self.assertEqual(list_parsed[0]["gid"], 144478)
+        self.assertEqual(list_parsed[0]["title"], "Metroid Prime 4: Beyond")
+        self.assertEqual(list_parsed[0]["release_date"], "2026-12-04")
+        self.assertEqual(list_parsed[0]["platform_name"], "Nintendo Switch 2")
+        self.assertIn("/images/large/", list_parsed[0]["box_url"])
+
+        recent_html = """
+        <div class="row">
+          <div class="col-3"><a href="/game.php?id=145069"><img src="https://cdn.thegamesdb.net/images/thumb/boxart/front/145069-1.jpg"></a></div>
+          <div class="col-9">
+            <h4><a href="/game.php?id=145069">Future Release 2026</a></h4>
+            <h6 class="text-muted">Platform: Sony Playstation 5</h6>
+            <p>Released 2026-11-28. Brand new PS5 action adventure title.... <a href="/game.php?id=145069">Read More</a></p>
+          </div>
+        </div>
+        """
+        recent_parsed = tgdb_svc._parse_tgdb_recently_added_html(recent_html)
+        self.assertEqual(len(recent_parsed), 1)
+        self.assertEqual(recent_parsed[0]["gid"], 145069)
+        self.assertEqual(recent_parsed[0]["platform_name"], "Sony Playstation 5")
+        self.assertEqual(recent_parsed[0]["release_date"], "2026-11-28")
+        self.assertTrue(recent_parsed[0]["overview"].startswith("Released 2026-11-28"))
 
 
 if __name__ == "__main__":

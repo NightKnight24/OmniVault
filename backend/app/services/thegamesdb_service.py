@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+from bs4 import BeautifulSoup
 
 from ..database import (
     BUNDLE_DATA_DIR,
@@ -857,6 +858,44 @@ async def sync_platform_from_thegamesdb(
                 break
 
     if not fetched_pages:
+        # Fallback to public TheGamesDB web listing (0 API quota) when REST API quota is exhausted
+        web_entries: List[Dict[str, Any]] = []
+        web_has_more = False
+        web_next_page: Optional[int] = None
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as web_client:
+            for page_num in range(start_page, start_page + max_pages):
+                try:
+                    w_resp = await web_client.get(
+                        f"https://thegamesdb.net/list_games.php?platform_id={tgdb_pid}&page={page_num}",
+                        headers={"User-Agent": "OmniVault/2.2"},
+                    )
+                except Exception:
+                    break
+                if w_resp.status_code != 200:
+                    break
+                cards = _parse_tgdb_list_games_html(w_resp.text)
+                if not cards:
+                    break
+                web_entries.extend(cards)
+                web_has_more = f"page={page_num + 1}" in w_resp.text
+                web_next_page = page_num + 1 if web_has_more else None
+                if not web_has_more:
+                    break
+
+        if web_entries:
+            web_imp, web_upd, _total_games, _plats = _upsert_web_tgdb_games(web_entries, scope="all")
+            return {
+                "status": "ok",
+                "source": "thegamesdb_web_live",
+                "platform": platform,
+                "platform_name": display_platform,
+                "imported": web_imp,
+                "updated": web_upd,
+                "pages_fetched": len(web_entries),
+                "has_more": web_has_more,
+                "next_page": web_next_page,
+                "remaining_monthly_allowance": creds.get("remaining_allowance"),
+            }
         code_hint = f"HTTP {last_error_status}" if last_error_status else "no response"
         return {"status": "error", "message": f"TheGamesDB returned {code_hint} on page {start_page}."}
 
@@ -1426,20 +1465,410 @@ async def sync_from_thegamesdb_static_dump(scope: str = "all") -> Dict[str, Any]
     }
 
 
+_PLATFORM_NAME_REVERSE_CACHE: Optional[Dict[str, Tuple[str, str]]] = None
+
+
+def _resolve_platform_from_tgdb_name(raw_name: str) -> Optional[Tuple[str, str]]:
+    """Maps a TheGamesDB web platform label (e.g. 'Nintendo Switch 2', 'PC') to (code, display_name)."""
+    global _PLATFORM_NAME_REVERSE_CACHE
+    clean = re.sub(r"\s+", " ", (raw_name or "").strip()).lower()
+    if not clean:
+        return None
+
+    if _PLATFORM_NAME_REVERSE_CACHE is None:
+        rev: Dict[str, Tuple[str, str]] = {}
+        ref = _load_tgdb_reference()
+        for pid_str, info in (ref.get("platforms") or {}).items():
+            try:
+                pid_int = int(pid_str)
+            except (TypeError, ValueError):
+                continue
+            code, disp = _resolve_tgdb_platform(pid_int)
+            p_name = re.sub(r"\s+", " ", str((info or {}).get("name") or "").strip()).lower()
+            p_alias = re.sub(r"\s+", " ", str((info or {}).get("alias") or "").strip()).lower()
+            if p_name:
+                rev.setdefault(p_name, (code, disp))
+            if p_alias:
+                rev.setdefault(p_alias, (code, disp))
+        for code, disp in TGDB_PLATFORM_DISPLAY_NAMES.items():
+            rev.setdefault(code.lower(), (code, disp))
+            rev.setdefault(re.sub(r"\s+", " ", disp.strip()).lower(), (code, disp))
+        rev.setdefault("super nintendo (snes)", ("SNES", TGDB_PLATFORM_DISPLAY_NAMES["SNES"]))
+        rev.setdefault("nintendo entertainment system (nes)", ("NES", TGDB_PLATFORM_DISPLAY_NAMES["NES"]))
+        rev.setdefault("sega mega drive", ("Genesis", TGDB_PLATFORM_DISPLAY_NAMES["Genesis"]))
+        rev.setdefault("sony playstation portable", ("PSP", TGDB_PLATFORM_DISPLAY_NAMES["PSP"]))
+        rev.setdefault("mac os", ("macOS", TGDB_PLATFORM_DISPLAY_NAMES["macOS"]))
+        rev.setdefault("pc", ("Windows", TGDB_PLATFORM_DISPLAY_NAMES["Windows"]))
+        _PLATFORM_NAME_REVERSE_CACHE = rev
+
+    hit = _PLATFORM_NAME_REVERSE_CACHE.get(clean)
+    if hit:
+        return hit
+    stripped = re.sub(r"\s*\([^)]*\)\s*", " ", clean).strip()
+    return _PLATFORM_NAME_REVERSE_CACHE.get(stripped)
+
+
+def _upgrade_tgdb_thumb(url: str) -> str:
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    return clean.replace("/images/thumb/", "/images/large/")
+
+
+def _parse_tgdb_list_games_html(html_text: str) -> List[Dict[str, Any]]:
+    """Parses TheGamesDB list_games.php HTML cards into structured game metadata entries."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    entries: List[Dict[str, Any]] = []
+    seen_gids: set = set()
+    for a in soup.select('a[href*="game.php?id="]'):
+        m = re.search(r"id=(\d+)", a.get("href", ""))
+        if not m:
+            continue
+        gid = int(m.group(1))
+        if gid in seen_gids:
+            continue
+        ps = [p.get_text(" ", strip=True) for p in a.select(".card-footer p")]
+        if not ps:
+            continue
+        title = _clean_tgdb_text(ps[0])
+        if not title:
+            continue
+        rel_date = ""
+        plat_name = ""
+        for txt in ps[1:]:
+            if re.match(r"^\d{4}(?:-\d{2}-\d{2})?$", txt.strip()):
+                rel_date = txt.strip()
+            else:
+                plat_name = txt.strip()
+        if not plat_name and ps:
+            plat_name = ps[-1].strip()
+        img = a.find("img")
+        box_url = _upgrade_tgdb_thumb(img.get("src", "") if img else "")
+        seen_gids.add(gid)
+        entries.append({
+            "gid": gid,
+            "title": title,
+            "platform_name": plat_name,
+            "release_date": rel_date,
+            "overview": "",
+            "box_url": box_url,
+        })
+    return entries
+
+
+def _parse_tgdb_recently_added_html(html_text: str) -> List[Dict[str, Any]]:
+    """Parses TheGamesDB recently_added.php feed rows into structured game metadata entries."""
+    soup = BeautifulSoup(html_text or "", "html.parser")
+    entries: List[Dict[str, Any]] = []
+    seen_gids: set = set()
+
+    for row in soup.select("div.row"):
+        h4_link = row.select_one('h4 a[href*="game.php?id="]')
+        if not h4_link:
+            continue
+        m = re.search(r"id=(\d+)", h4_link.get("href", ""))
+        if not m:
+            continue
+        gid = int(m.group(1))
+        if gid in seen_gids:
+            continue
+        title = _clean_tgdb_text(h4_link.get_text(" ", strip=True))
+        if not title:
+            continue
+
+        plat_name = ""
+        for h6 in row.select("h6.text-muted"):
+            t = h6.get_text(" ", strip=True)
+            if t.lower().startswith("platform:"):
+                plat_name = t.split(":", 1)[1].strip()
+                break
+        if not plat_name:
+            continue
+
+        rel_date = ""
+        overview = ""
+        for p_el in row.select("p"):
+            txt = p_el.get_text(" ", strip=True)
+            m_dt = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", txt)
+            if m_dt and not rel_date:
+                rel_date = m_dt.group(1)
+            if txt and "no overview is currently available" not in txt.lower():
+                cleaned_ov = re.sub(r"\s*\.\.\.\s*Read More$", "", txt).strip()
+                if len(cleaned_ov) > len(overview):
+                    overview = cleaned_ov
+
+        img = row.find("img")
+        box_url = _upgrade_tgdb_thumb(img.get("src", "") if img else "")
+        seen_gids.add(gid)
+        entries.append({
+            "gid": gid,
+            "title": title,
+            "platform_name": plat_name,
+            "release_date": rel_date,
+            "overview": overview,
+            "box_url": box_url,
+        })
+    return entries
+
+
+def _upsert_web_tgdb_games(entries: List[Dict[str, Any]], scope: str = "all") -> Tuple[int, int, int, int]:
+    """Deduplicates 1G1R and upserts web-scraped TheGamesDB entries into SQLite + cached_covers."""
+    clean_scope = (scope or "all").strip().lower()
+    modern_only = clean_scope == "modern"
+    modern_set = set(MODERN_SYNC_PLATFORMS)
+
+    best_by_key: Dict[tuple, Dict[str, Any]] = {}
+    for item in entries:
+        resolved = _resolve_platform_from_tgdb_name(item.get("platform_name", ""))
+        if not resolved:
+            continue
+        plat, disp_plat = resolved
+        if modern_only and plat not in modern_set:
+            continue
+        gid = int(item.get("gid") or 0)
+        gtitle = _clean_tgdb_text(item.get("title"))
+        norm = _normalize_title(gtitle)
+        if not gid or not gtitle or not norm:
+            continue
+        rel_date = str(item.get("release_date") or "").strip()
+        year = _parse_release_year(rel_date)
+        overview = _clean_tgdb_text(item.get("overview"))
+        box_url = str(item.get("box_url") or "").strip() or f"https://cdn.thegamesdb.net/images/large/boxart/front/{gid}-1.jpg"
+        score = (1 if overview else 0, 1 if rel_date else 0, gid)
+
+        key = (plat, norm)
+        prev = best_by_key.get(key)
+        if prev is None or score > prev["score"]:
+            best_by_key[key] = {
+                "score": score,
+                "gid": gid,
+                "title": gtitle,
+                "display_plat": disp_plat,
+                "overview": overview,
+                "year": year,
+                "rel_date": rel_date,
+                "box_url": box_url,
+            }
+
+    if not best_by_key:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        total_games = int(cur.execute("SELECT COUNT(*) FROM games").fetchone()[0])
+        total_plats = int(cur.execute("SELECT COUNT(DISTINCT platform) FROM games").fetchone()[0])
+        conn.close()
+        return (0, 0, total_games, total_plats)
+
+    ensure_games_extended_columns()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "CREATE TABLE IF NOT EXISTS cached_covers ("
+        "title_key TEXT PRIMARY KEY, platform TEXT, cover_url TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+    )
+    cursor.execute(
+        "SELECT id, platform, title, description, release_year, release_date, box_art_2d, box_art_3d, backdrop FROM games"
+    )
+    existing_by_key: Dict[tuple, Dict[str, Any]] = {}
+    for row in cursor.fetchall():
+        norm = _normalize_title(row["title"])
+        if norm and (row["platform"], norm) not in existing_by_key:
+            existing_by_key[(row["platform"], norm)] = dict(row)
+
+    updates: List[tuple] = []
+    inserts: List[tuple] = []
+    cover_upserts: List[tuple] = []
+
+    for (plat, norm), item in best_by_key.items():
+        gid = item["gid"]
+        gtitle = item["title"]
+        disp_plat = item["display_plat"]
+        overview = item["overview"]
+        year = item["year"]
+        rel_date = item["rel_date"]
+        box_url = item["box_url"]
+
+        cover_upserts.append((_cover_cache_key(gtitle, plat), plat, box_url))
+        existing = existing_by_key.get((plat, norm))
+        if existing:
+            new_desc = existing["description"]
+            if overview and _is_generic_desc(existing["description"]):
+                new_desc = overview
+            new_year = existing["release_year"] or year
+            new_rel_date = existing.get("release_date") or rel_date
+            old_box = existing.get("box_art_2d") or ""
+            new_box = box_url if (not old_box or "libretro-thumbnails" in old_box or "thumb/boxart/" in old_box) else old_box
+            new_box3d = existing.get("box_art_3d") or new_box
+            new_backdrop = existing.get("backdrop") or new_box
+            if (
+                new_desc != existing["description"]
+                or new_year != existing["release_year"]
+                or new_rel_date != (existing.get("release_date") or "")
+                or new_box != old_box
+            ):
+                updates.append((new_desc, new_year, new_rel_date, new_box, new_box3d, new_backdrop, existing["id"]))
+        else:
+            row_id = f"{plat.lower()}-tgdb-{gid}"
+            slug = re.sub(r"[^a-z0-9]+", "-", gtitle.lower()).strip("-") or row_id
+            desc_final = overview or f"{gtitle} for {disp_plat}."
+            inserts.append((
+                row_id, gtitle, slug, plat, disp_plat, "Action", "|Action|",
+                year, rel_date, desc_final, box_url, box_url, box_url, "", "[]", plat.lower(),
+            ))
+
+    if updates:
+        cursor.executemany(
+            "UPDATE games SET description = ?, release_year = ?, release_date = ?, box_art_2d = ?, box_art_3d = ?, backdrop = ? WHERE id = ?",
+            updates,
+        )
+    if inserts:
+        cursor.executemany(
+            """
+            INSERT OR IGNORE INTO games (
+                id, title, slug, platform, platform_name, genre, genres_list,
+                release_year, release_date, description, box_art_2d, box_art_3d,
+                backdrop, trailer_url, screenshots, rom_format, is_featured
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            """,
+            inserts,
+        )
+    if cover_upserts:
+        cursor.executemany(
+            "INSERT OR REPLACE INTO cached_covers (title_key, platform, cover_url) VALUES (?, ?, ?)",
+            cover_upserts,
+        )
+
+    conn.commit()
+    total_games = int(cursor.execute("SELECT COUNT(*) FROM games").fetchone()[0])
+    total_plats = int(cursor.execute("SELECT COUNT(DISTINCT platform) FROM games").fetchone()[0])
+    conn.close()
+
+    from ..database import rebuild_fast_catalog_indexes
+    from ..routers.games import invalidate_catalog_meta_cache
+    rebuild_fast_catalog_indexes(force=True)
+    invalidate_catalog_meta_cache()
+    return (len(inserts), len(updates), total_games, total_plats)
+
+
+async def sync_latest_from_thegamesdb_web(
+    scope: str = "all",
+    max_recent_pages: int = 80,
+    include_full_switch2: bool = True,
+) -> Dict[str, Any]:
+    """
+    Fetches live post-static-dump releases from TheGamesDB public web pages (recently_added.php
+    across all 153 consoles + full Switch 2 list_games.php) using ZERO API quota calls.
+    """
+    conn = get_db_connection()
+    cur = conn.cursor()
+    row = cur.execute(
+        "SELECT MAX(CAST(SUBSTR(id, INSTR(id, '-tgdb-') + 6) AS INTEGER)) FROM games WHERE id LIKE '%-tgdb-%'"
+    ).fetchone()
+    conn.close()
+    local_max_gid = int(row[0] or 0) if row else 0
+
+    collected: List[Dict[str, Any]] = []
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_text(client: httpx.AsyncClient, url: str) -> str:
+        async with sem:
+            try:
+                resp = await client.get(url, headers={"User-Agent": "OmniVault/2.2"})
+                return resp.text if resp.status_code == 200 else ""
+            except Exception:
+                return ""
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            if include_full_switch2:
+                for batch_start in range(1, 41, 4):
+                    pages = list(range(batch_start, min(41, batch_start + 4)))
+                    htmls = await asyncio.gather(
+                        *[_fetch_text(client, f"https://thegamesdb.net/list_games.php?platform_id=5021&page={p}") for p in pages]
+                    )
+                    batch_empty = False
+                    for h in htmls:
+                        cards = _parse_tgdb_list_games_html(h)
+                        if not cards:
+                            batch_empty = True
+                            break
+                        collected.extend(cards)
+                    if batch_empty:
+                        break
+
+            for batch_start in range(1, max_recent_pages + 1, 4):
+                pages = list(range(batch_start, min(max_recent_pages + 1, batch_start + 4)))
+                htmls = await asyncio.gather(
+                    *[_fetch_text(client, f"https://thegamesdb.net/recently_added.php?page={p}") for p in pages]
+                )
+                stop_paging = False
+                batch_min_gid: Optional[int] = None
+                for h in htmls:
+                    rows = _parse_tgdb_recently_added_html(h)
+                    if not rows:
+                        stop_paging = True
+                        break
+                    collected.extend(rows)
+                    page_min = min(r["gid"] for r in rows)
+                    batch_min_gid = page_min if batch_min_gid is None else min(batch_min_gid, page_min)
+                if stop_paging or (local_max_gid > 0 and batch_min_gid is not None and batch_min_gid <= local_max_gid):
+                    break
+    except Exception as exc:
+        return {"status": "error", "message": f"Live web sync failed: {exc}"}
+
+    if not collected:
+        return {"status": "error", "message": "TheGamesDB web sync returned no entries."}
+
+    imported, updated, total_games, total_plats = _upsert_web_tgdb_games(collected, scope=scope)
+    return {
+        "status": "ok",
+        "source": "thegamesdb_web_live",
+        "imported": imported,
+        "updated": updated,
+        "total_catalog_games": total_games,
+        "total_platforms_in_catalog": total_plats,
+        "max_tgdb_id_seen": max(c["gid"] for c in collected),
+    }
+
+
 async def sync_all_platforms_from_thegamesdb(
     scope: str = "all",
     pages_per_platform: int = 1,
     use_static_dump: bool = True,
 ) -> Dict[str, Any]:
     """
-    Syncs multiple or all 39 platforms from TheGamesDB.
-    Uses TheGamesDB's free zero-quota static catalog dump by default, falling back to API pagination if unreachable.
+    Syncs multiple or all platforms from TheGamesDB.
+    Uses TheGamesDB's free zero-quota static catalog dump + live web delta sync for latest releases,
+    falling back to API pagination only if unreachable.
     """
     clean_scope = (scope or "all").strip().lower()
     if use_static_dump:
         dump_res = await sync_from_thegamesdb_static_dump(scope=clean_scope)
+        live_res = await sync_latest_from_thegamesdb_web(scope=clean_scope)
         if dump_res.get("status") == "ok":
+            if live_res.get("status") == "ok":
+                dump_res["total_imported"] = int(dump_res.get("total_imported") or 0) + int(live_res.get("imported") or 0)
+                dump_res["total_updated"] = int(dump_res.get("total_updated") or 0) + int(live_res.get("updated") or 0)
+                dump_res["total_catalog_games"] = live_res.get("total_catalog_games") or dump_res.get("total_catalog_games")
+                dump_res["total_platforms_in_catalog"] = live_res.get("total_platforms_in_catalog") or dump_res.get("total_platforms_in_catalog")
+                dump_res["live_web_imported"] = int(live_res.get("imported") or 0)
+                dump_res["source"] = "thegamesdb_static_dump+web_live"
             return dump_res
+        if live_res.get("status") == "ok":
+            return {
+                "status": "ok",
+                "source": "thegamesdb_web_live",
+                "api_calls_used": 0,
+                "scope": "modern" if clean_scope == "modern" else "all",
+                "platforms_synced": live_res.get("total_platforms_in_catalog", 0),
+                "total_platforms_in_catalog": live_res.get("total_platforms_in_catalog", 0),
+                "total_imported": int(live_res.get("imported") or 0),
+                "total_updated": int(live_res.get("updated") or 0),
+                "total_catalog_games": live_res.get("total_catalog_games", 0),
+                "live_web_imported": int(live_res.get("imported") or 0),
+                "remaining_monthly_allowance": None,
+                "stopped_early": False,
+                "results": [],
+            }
         print(f"[TheGamesDB Static Dump Fallback]: {dump_res.get('message')}")
 
     creds = get_thegamesdb_credentials()

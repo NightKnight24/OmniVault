@@ -332,8 +332,9 @@ export default function App() {
       const res = await syncAllTheGamesDbPlatforms('all', 1, true);
       await Promise.all([loadPlatforms(), loadGenresAndFacets(), loadGames()]);
       playVictorySound();
+      const latestNote = res.live_web_imported > 0 ? ' • including latest console releases' : '';
       showNotification(
-        `Catalog resynced: ${(res.total_catalog_games || 0).toLocaleString()} titles (+${(res.total_imported || 0).toLocaleString()} new, ${(res.total_updated || 0).toLocaleString()} enriched, 0 API quota used)!`
+        `Catalog resynced: ${(res.total_catalog_games || 0).toLocaleString()} titles (+${(res.total_imported || 0).toLocaleString()} new, ${(res.total_updated || 0).toLocaleString()} enriched${latestNote}, 0 API quota used)!`
       );
     } catch (err) {
       console.error('Full catalog resync error:', err);
