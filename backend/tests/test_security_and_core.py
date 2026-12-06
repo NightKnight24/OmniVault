@@ -5,6 +5,7 @@ import json
 import re
 import socket
 import sqlite3
+import struct
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,7 @@ from app.services import downloader as dl_svc
 from app.services import realdebrid_service as rd_svc
 from app.services import thegamesdb_service as tgdb_svc
 from app.services.downloader import (
+    ArchivePlatformMismatchError,
     _is_valid_failover_candidate,
     _safe_extract_zip,
     extract_and_resolve_rom_files,
@@ -45,6 +47,7 @@ from app.services.mirror_resolver import (
     _url_matches_slug,
     build_release_bundles,
     mirror_resolver,
+    validate_archive_member_names,
 )
 from app.services.torrent_policy import check_torrent_download_allowed, normalize_torrent_mode
 from app.services.url_validation import ALLOWED_COVER_HOSTS, make_ssrf_redirect_hook, validate_url
@@ -942,6 +945,159 @@ class SecurityAndCoreTests(unittest.TestCase):
             mirrors = asyncio.run(mirror_resolver.get_rom_mirrors("Hades", "Switch"))
         self.assertEqual(len(mirrors), 1)
         self.assertIn("validswitch002", mirrors[0]["direct_url"])
+
+    def test_archive_inner_member_validation_and_remote_peeking(self):
+        # 1. Pure validate_archive_member_names helper
+        ok, msg = validate_archive_member_names(["Hades-GOG/setup.exe", "readme.txt"], "Switch", "Hades")
+        self.assertFalse(ok)
+        self.assertIn("setup.exe", msg or "")
+        self.assertFalse(validate_archive_member_names(["Super Metroid.gba"], "SNES", "Super Metroid")[0])
+        self.assertFalse(validate_archive_member_names(["UP0001-CUSA12345_00-GAME.pkg"], "PS5", "Some Game")[0])
+        self.assertFalse(validate_archive_member_names(["Game [Switch].nsp"], "Switch2", "Game")[0])
+
+        self.assertTrue(validate_archive_member_names(["Hades.nsp", "readme.txt"], "Switch", "Hades")[0])
+        self.assertTrue(validate_archive_member_names(["Hades/setup.exe"], "Windows", "Hades")[0])
+        self.assertTrue(validate_archive_member_names(["Game.iso"], "PS2", "Game")[0])
+
+        # 2. Local ZIP extraction guard (auto_extract enabled AND disabled)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bad_zip = tmp_path / "Metroid.zip"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("Hades-GOG/setup.exe", b"MZ" * 200)
+                zf.writestr("readme.txt", b"info")
+            bad_zip.write_bytes(buf.getvalue())
+
+            with patch.object(dl_svc, "_is_auto_extract_enabled", return_value=True):
+                with self.assertRaises(ArchivePlatformMismatchError):
+                    extract_and_resolve_rom_files(bad_zip, "Metroid", "Switch")
+            self.assertFalse(bad_zip.exists())
+            self.assertFalse((tmp_path / "Hades-GOG" / "setup.exe").exists())
+
+            # Even with auto_extract=False, readonly inspection rejects & cleans bad archive
+            bad_zip.write_bytes(buf.getvalue())
+            with patch.object(dl_svc, "_is_auto_extract_enabled", return_value=False):
+                with self.assertRaises(ArchivePlatformMismatchError):
+                    extract_and_resolve_rom_files(bad_zip, "Metroid", "Switch")
+            self.assertFalse(bad_zip.exists())
+
+            # Clean Switch ZIP extracts and removes archive cleanly
+            good_zip = tmp_path / "Metroid_Clean.zip"
+            buf_ok = io.BytesIO()
+            with zipfile.ZipFile(buf_ok, "w") as zf:
+                zf.writestr("Metroid.nsp", b"NSP" * 200)
+                zf.writestr("readme.txt", b"info")
+            good_zip.write_bytes(buf_ok.getvalue())
+            with patch.object(dl_svc, "_is_auto_extract_enabled", return_value=True):
+                resolved = extract_and_resolve_rom_files(good_zip, "Metroid", "Switch")
+            self.assertEqual([p.name for p in resolved], ["Metroid.nsp"])
+            self.assertFalse(good_zip.exists())
+
+        # 3. Remote ZIP central-directory & RAR4 header parsers
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("Game-GOG/setup.exe", b"PAYLOAD" * 50)
+        zip_bytes = zbuf.getvalue()
+        parsed_zip_names = cloud_svc._parse_zip_tail_member_names(zip_bytes)
+        self.assertEqual(parsed_zip_names, ["Game-GOG/setup.exe"])
+        self.assertFalse(validate_archive_member_names(parsed_zip_names, "Switch", "Game")[0])
+
+        # Valid minimal RAR4 archive signature + archive header (0x73) + file header (0x74)
+        rar_sig = b"Rar!\x1a\x07\x00"
+        arch_hdr = struct.pack("<HBHH", 0, 0x73, 0, 13) + b"\x00" * 6
+        fname_bytes = b"Game-GOG.exe"
+        file_hdr_size = 32 + len(fname_bytes)
+        file_hdr = (
+            struct.pack("<HBHH", 0, 0x74, 0x8000, file_hdr_size)
+            + struct.pack("<IIBI I BB H I", 10, 10, 2, 0, 0, 29, 0x30, len(fname_bytes), 0x20)
+            + fname_bytes
+        )
+        rar_bytes = rar_sig + arch_hdr + file_hdr
+        parsed_rar_names = cloud_svc._parse_rar_head_member_names(rar_bytes)
+        self.assertEqual(parsed_rar_names, ["Game-GOG.exe"])
+        self.assertFalse(validate_archive_member_names(parsed_rar_names, "Switch", "Game")[0])
+
+        # 4. stream_url_to_cloud_api rejects before upload on bad Content-Disposition & bad ZIP Range peek
+        upload_opened = False
+
+        async def _fail_if_opened(*args, **kwargs):
+            nonlocal upload_opened
+            upload_opened = True
+            return ("https://upload.example/should_not_open", 2048, "remote")
+
+        class PeekTestResp:
+            def __init__(self, status_code=200, headers=None, content=b""):
+                self.status_code = status_code
+                self.headers = headers or {}
+                self.content = content
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class PeekTestClient:
+            def __init__(self, disp_name, total_len, range_bytes=b""):
+                self._disp_name = disp_name
+                self._total_len = total_len
+                self._range_bytes = range_bytes
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url, headers=None):
+                hdrs = {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Disposition": f'attachment; filename="{self._disp_name}"',
+                    "Content-Length": str(self._total_len),
+                }
+                return PeekTestResp(200, hdrs)
+
+            async def get(self, url, headers=None, timeout=None):
+                return PeekTestResp(206, {}, self._range_bytes)
+
+        with (
+            patch.object(cloud_svc, "_load_raw_cloud_config", return_value={"default_target": "gdrive", "providers": {"gdrive": {"access_token": "tok", "prefer_api": True}}}),
+            patch.object(cloud_svc, "_find_rclone_binary", return_value=None),
+            patch.object(cloud_svc.httpx, "AsyncClient", return_value=PeekTestClient("Resident.Evil-GOG.rar", 5000)),
+            patch.object(cloud_svc, "_open_cloud_upload_session", side_effect=_fail_if_opened),
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    cloud_svc.stream_url_to_cloud_api(
+                        provider_id="gdrive",
+                        source_url="https://mirror.example/dl/123",
+                        request_headers={},
+                        fallback_filename="Resident Evil.rar",
+                        platform="Switch2",
+                        game_title="Resident Evil",
+                    )
+                )
+        self.assertFalse(upload_opened)
+
+        with (
+            patch.object(cloud_svc, "_load_raw_cloud_config", return_value={"default_target": "gdrive", "providers": {"gdrive": {"access_token": "tok", "prefer_api": True}}}),
+            patch.object(cloud_svc, "_find_rclone_binary", return_value=None),
+            patch.object(cloud_svc.httpx, "AsyncClient", return_value=PeekTestClient("HollowKnight.zip", len(zip_bytes), zip_bytes)),
+            patch.object(cloud_svc, "_open_cloud_upload_session", side_effect=_fail_if_opened),
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(
+                    cloud_svc.stream_url_to_cloud_api(
+                        provider_id="gdrive",
+                        source_url="https://mirror.example/dl/456",
+                        request_headers={},
+                        fallback_filename="HollowKnight.zip",
+                        platform="Switch",
+                        game_title="Hollow Knight",
+                    )
+                )
+        self.assertFalse(upload_opened)
 
 
 if __name__ == "__main__":

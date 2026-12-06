@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,192 @@ _QUOTA_ERROR_MARKERS = (
     "exceeded your drive storage",
     "quota has been exceeded",
 )
+
+
+def _parse_zip_tail_member_names(tail_bytes: bytes) -> List[str]:
+    """Parses ZIP central directory filenames from the tail bytes of a remote ZIP stream."""
+    if not tail_bytes or len(tail_bytes) < 22:
+        return []
+    eocd_sig = b"PK\x05\x06"
+    cd_sig = b"PK\x01\x02"
+    pos = tail_bytes.rfind(eocd_sig)
+    names: List[str] = []
+
+    if pos != -1 and pos + 22 <= len(tail_bytes):
+        cd_offset = len(tail_bytes)
+        cd_size, _ = struct.unpack_from("<II", tail_bytes, pos + 12)
+        # If total archive fits in buffer or tail holds central directory, parse sequentially from CD start
+        start = max(0, len(tail_bytes) - 22 - cd_size)
+        if tail_bytes[start : start + 4] == cd_sig:
+            cd_offset = start
+        else:
+            first_cd = tail_bytes.find(cd_sig)
+            if first_cd != -1:
+                cd_offset = first_cd
+        idx = cd_offset
+        while idx + 46 <= pos and len(names) < 200:
+            if tail_bytes[idx : idx + 4] != cd_sig:
+                nxt = tail_bytes.find(cd_sig, idx + 1, pos)
+                if nxt == -1:
+                    break
+                idx = nxt
+                continue
+            fields = struct.unpack_from("<4sHHHHHHIIIHHHHHII", tail_bytes, idx)
+            flags = fields[3]
+            fn_len, extra_len, cmt_len = fields[10], fields[11], fields[12]
+            name_start = idx + 46
+            name_end = name_start + fn_len
+            if name_end > len(tail_bytes):
+                break
+            raw_fn = tail_bytes[name_start:name_end]
+            enc = "utf-8" if (flags & 0x800) else "cp437"
+            name = raw_fn.decode(enc, errors="replace")
+            if name and not name.endswith("/"):
+                names.append(name)
+            idx = name_end + extra_len + cmt_len
+        if names:
+            return names
+
+    # Fallback scan for any central directory file records present in tail_bytes
+    idx = 0
+    while len(names) < 200:
+        hit = tail_bytes.find(cd_sig, idx)
+        if hit == -1 or hit + 46 > len(tail_bytes):
+            break
+        fields = struct.unpack_from("<4sHHHHHHIIIHHHHHII", tail_bytes, hit)
+        flags = fields[3]
+        fn_len, extra_len, cmt_len = fields[10], fields[11], fields[12]
+        name_start = hit + 46
+        name_end = name_start + fn_len
+        if fn_len <= 0 or name_end > len(tail_bytes):
+            idx = hit + 4
+            continue
+        raw_fn = tail_bytes[name_start:name_end]
+        enc = "utf-8" if (flags & 0x800) else "cp437"
+        name = raw_fn.decode(enc, errors="replace")
+        if name and not name.endswith("/"):
+            names.append(name)
+        idx = name_end + extra_len + cmt_len
+    return names
+
+
+def _read_rar5_vint(buf: bytes, pos: int) -> Tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < len(buf) and shift < 63:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    raise ValueError("Truncated RAR5 vint")
+
+
+def _parse_rar_head_member_names(head_bytes: bytes) -> List[str]:
+    """Parses unencrypted RAR4 or RAR5 member filenames from the leading bytes of a RAR stream."""
+    if not head_bytes or len(head_bytes) < 20:
+        return []
+    names: List[str] = []
+
+    if head_bytes.startswith(b"Rar!\x1a\x07\x01\x00"):
+        pos = 8
+        while pos + 8 <= len(head_bytes) and len(names) < 100:
+            try:
+                pos += 4  # head_crc32
+                head_size, pos = _read_rar5_vint(head_bytes, pos)
+                blk_end = pos + head_size
+                if head_size <= 0 or blk_end > len(head_bytes):
+                    break
+                head_type, cur = _read_rar5_vint(head_bytes, pos)
+                head_flags, cur = _read_rar5_vint(head_bytes, cur)
+                if head_flags & 0x0001:
+                    _, cur = _read_rar5_vint(head_bytes, cur)  # extra_size
+                data_size = 0
+                if head_flags & 0x0002:
+                    data_size, cur = _read_rar5_vint(head_bytes, cur)
+                if head_type == 4:  # encrypted archive header
+                    break
+                if head_type == 2:  # file header
+                    f_flags, cur = _read_rar5_vint(head_bytes, cur)
+                    _, cur = _read_rar5_vint(head_bytes, cur)  # unpacked_size
+                    _, cur = _read_rar5_vint(head_bytes, cur)  # attributes
+                    if f_flags & 0x0002:
+                        cur += 4  # mtime
+                    if f_flags & 0x0004:
+                        cur += 4  # data_crc32
+                    _, cur = _read_rar5_vint(head_bytes, cur)  # compression_info
+                    _, cur = _read_rar5_vint(head_bytes, cur)  # host_os
+                    name_len, cur = _read_rar5_vint(head_bytes, cur)
+                    if 0 < name_len <= 1024 and cur + name_len <= blk_end and not (f_flags & 0x0001):
+                        fname = head_bytes[cur : cur + name_len].decode("utf-8", errors="replace").strip("\x00")
+                        if fname:
+                            names.append(fname)
+                pos = blk_end + data_size
+            except Exception:
+                break
+        return names
+
+    if head_bytes.startswith(b"Rar!\x1a\x07\x00"):
+        pos = 7
+        while pos + 7 <= len(head_bytes) and len(names) < 100:
+            _, h_type, h_flags, h_size = struct.unpack_from("<HBHH", head_bytes, pos)
+            if h_size < 7:
+                break
+            if h_type == 0x74 and pos + 32 <= len(head_bytes):
+                pack_size = struct.unpack_from("<I", head_bytes, pos + 7)[0]
+                name_size = struct.unpack_from("<H", head_bytes, pos + 26)[0]
+                fn_off = pos + (40 if (h_flags & 0x0100) else 32)
+                if h_flags & 0x0100 and pos + 36 <= len(head_bytes):
+                    high_pack = struct.unpack_from("<I", head_bytes, pos + 32)[0]
+                    pack_size |= (high_pack << 32)
+                if 0 < name_size <= 1024 and fn_off + name_size <= len(head_bytes):
+                    raw_fn = head_bytes[fn_off : fn_off + name_size]
+                    if b"\x00" in raw_fn and (h_flags & 0x0200):
+                        raw_fn = raw_fn.split(b"\x00", 1)[0]
+                    fname = raw_fn.decode("utf-8", errors="replace").strip("\x00")
+                    if fname and not (h_flags & 0x20):
+                        names.append(fname)
+                add_len = pack_size if (h_flags & 0x8000) else 0
+                pos += h_size + add_len
+            else:
+                pos += h_size
+        return names
+
+    return names
+
+
+async def _peek_remote_archive_members(
+    dl_client: httpx.AsyncClient,
+    source_url: str,
+    request_headers: Dict[str, str],
+    filename: str,
+    total_bytes: int,
+) -> List[str]:
+    """
+    Uses a tiny HTTP byte-range read to inspect remote .zip central directory (tail <=64 KB)
+    or .rar header (first 8 KB) before committing multi-GB cloud streaming transfers.
+    """
+    fn_low = (filename or "").lower()
+    if total_bytes <= 64 or not fn_low.endswith((".zip", ".rar")):
+        return []
+    try:
+        hdrs = dict(request_headers or {})
+        if fn_low.endswith(".zip"):
+            start = max(0, total_bytes - 65558)
+            hdrs["Range"] = f"bytes={start}-{total_bytes - 1}"
+            r = await dl_client.get(source_url, headers=hdrs, timeout=8.0)
+            if r.status_code in (200, 206):
+                return _parse_zip_tail_member_names(r.content)
+        elif fn_low.endswith(".rar"):
+            end = min(total_bytes - 1, 8191)
+            hdrs["Range"] = f"bytes=0-{end}"
+            r = await dl_client.get(source_url, headers=hdrs, timeout=8.0)
+            if r.status_code in (200, 206):
+                return _parse_rar_head_member_names(r.content)
+    except Exception:
+        pass
+    return []
 
 
 def _is_quota_error_text(text: str) -> bool:
@@ -2321,6 +2508,7 @@ async def stream_url_to_cloud_api(
     request_headers: Dict[str, str],
     fallback_filename: str,
     platform: str,
+    game_title: str = "",
     progress_cb: Optional[Callable[[int, int, float], None]] = None,
     is_paused_cb: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
@@ -2373,12 +2561,25 @@ async def stream_url_to_cloud_api(
                 cd = response.headers.get("Content-Disposition") or ""
                 filename = resolve_safe_cloud_filename(fallback_filename, cd, source_url, platform)
 
+                from .mirror_resolver import _platform_conflicts, validate_archive_member_names
+                if _platform_conflicts(filename, platform, query_title=game_title):
+                    raise ValueError(f"Mirror returned wrong-platform file '{filename}' for {platform}")
+
                 total_bytes = int(response.headers.get("Content-Length") or 0)
                 if total_bytes <= 0:
                     c_range = response.headers.get("Content-Range") or ""
                     m_rng = re.search(r"/(\d+)$", c_range)
                     if m_rng:
                         total_bytes = int(m_rng.group(1))
+
+                if filename.lower().endswith((".zip", ".rar")) and total_bytes > 0:
+                    peeked_members = await _peek_remote_archive_members(
+                        dl_client, source_url, request_headers, filename, total_bytes
+                    )
+                    if peeked_members:
+                        ok_plat, plat_reason = validate_archive_member_names(peeked_members, platform, game_title)
+                        if not ok_plat:
+                            raise ValueError(plat_reason or f"Remote archive contents conflict with {platform}")
 
                 if use_rclone and rclone_bin:
                     return await _stream_response_to_rclone_rcat(

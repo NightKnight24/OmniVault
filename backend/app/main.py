@@ -50,7 +50,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="OmniVault API",
     description="ROM Finder, Metadata Catalog & Download Manager",
-    version="2.2.3",
+    version="2.2.4",
     lifespan=lifespan
 )
 

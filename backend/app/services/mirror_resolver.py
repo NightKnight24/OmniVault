@@ -1063,6 +1063,59 @@ def _text_matches_keyword(text: str, keyword: str, platform: Optional[str] = Non
     return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw_low)}(?![a-z0-9])", txt_low))
 
 
+_ARCHIVE_IGNORED_EXTS = {
+    ".txt", ".nfo", ".md", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+    ".pdf", ".url", ".htm", ".html", ".xml", ".json", ".sfv", ".md5", ".sha1",
+    ".sha256", ".srt", ".sub", ".ini", ".cfg", ".log", ".diz", ".cue",
+}
+
+_PLAYABLE_ARCHIVE_EXTS = {
+    *{f".{ext}" for ext in _EXTENSION_ALLOWED_PLATFORMS},
+    ".iso", ".chd", ".bin", ".cso", ".pbp", ".rom", ".ws", ".wsc", ".img", ".toast", ".app",
+}
+
+
+def validate_archive_member_names(
+    member_names: List[str],
+    platform: Optional[str],
+    game_title: str = "",
+) -> Tuple[bool, Optional[str]]:
+    """
+    Inspects inner member filenames/paths of a .zip/.rar/.7z archive and rejects it when
+    it contains conflicting platform files without any clean target-platform playable ROM/file.
+    """
+    plat_up = (platform or "").strip().upper()
+    if not plat_up or plat_up in ("ALL", "RETRO") or not member_names:
+        return (True, None)
+
+    conflicting_files: List[str] = []
+    clean_playable: List[str] = []
+
+    for raw_name in member_names:
+        norm = str(raw_name or "").replace("\\", "/").strip()
+        if not norm or norm.endswith("/"):
+            continue
+        low_norm = norm.lower()
+        if low_norm.startswith("__macosx/") or "/__macosx/" in low_norm:
+            continue
+        leaf = norm.rsplit("/", 1)[-1]
+        if not leaf or leaf.startswith("."):
+            continue
+        dot_idx = leaf.rfind(".")
+        ext = leaf[dot_idx:].lower() if dot_idx != -1 else ""
+        if ext in _ARCHIVE_IGNORED_EXTS:
+            continue
+
+        if _platform_conflicts(norm, platform, query_title=game_title):
+            conflicting_files.append(leaf)
+        elif ext in _PLAYABLE_ARCHIVE_EXTS or (plat_up == "MACOS" and ".app/" in low_norm):
+            clean_playable.append(leaf)
+
+    if conflicting_files and not clean_playable:
+        return (False, f"Archive contains wrong-platform file '{conflicting_files[0]}' for {platform}")
+    return (True, None)
+
+
 def _extract_part_number(context_txt: str, href: str = "") -> Optional[int]:
     """Extracts 1..99 archive part/disc numbers from release link labels or filenames."""
     combined = f"{context_txt or ''} {href or ''}"

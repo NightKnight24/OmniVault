@@ -26,6 +26,10 @@ _FAILED_MIRROR_URLS: Dict[str, float] = {}
 _FAILED_URL_TTL = 1800.0
 
 
+class ArchivePlatformMismatchError(ValueError):
+    """Raised when an archive's inner contents belong to a different platform than requested."""
+
+
 def mark_url_failed(url: str) -> None:
     clean = (url or "").strip()
     if clean:
@@ -240,8 +244,13 @@ def _abort_part_group(
     return len(aborted_ids)
 
 
-def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> List[str]:
-    """Extracts ZIP members safely with Zip-Slip protection, disk-space precheck, and 1 MB streaming."""
+def _safe_extract_zip(
+    zip_path: Path,
+    extract_dir: Path,
+    platform: str = "",
+    game_title: str = "",
+) -> List[str]:
+    """Extracts ZIP members safely with Zip-Slip protection, inner-platform guard, disk-space precheck, and 1 MB streaming."""
     import stat
     import zipfile
 
@@ -267,6 +276,16 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> List[str]:
                 if not info.is_dir():
                     total_uncompressed += max(0, int(info.file_size or 0))
 
+            if platform:
+                from .mirror_resolver import validate_archive_member_names
+                ok_plat, plat_reason = validate_archive_member_names(
+                    [info.filename for info, _ in safe_members if not info.is_dir()],
+                    platform,
+                    game_title,
+                )
+                if not ok_plat:
+                    raise ArchivePlatformMismatchError(plat_reason or f"Archive contents conflict with {platform}")
+
             free_bytes = shutil.disk_usage(str(base)).free
             if free_bytes < total_uncompressed + (256 * 1024 * 1024):
                 raise RuntimeError("Insufficient disk space to auto-extract archive")
@@ -291,14 +310,18 @@ def _safe_extract_zip(zip_path: Path, extract_dir: Path) -> List[str]:
     return extracted
 
 
-def _safe_extract_7z(archive_path: Path, extract_dir: Path, bin_cmd: str) -> List[str]:
-    """Inspects 7z/RAR archive members before non-interactive streaming extraction with disk-space guard."""
-    resolved_bin = bin_cmd if (bin_cmd and os.path.exists(bin_cmd)) else (shutil.which(bin_cmd or "") or "")
-    if not resolved_bin:
-        raise RuntimeError("7z binary not installed")
+def _resolve_7z_binary() -> str:
+    if sys.platform == "win32":
+        win_7z = [
+            r"C:\OmniVault\bin\7z.exe",
+            r"C:\Windows\System32\7z.exe",
+            r"C:\Program Files\Python312-arm64\Scripts\7z.exe",
+        ]
+        return next((c for c in win_7z if os.path.exists(c)), shutil.which("7z.exe") or shutil.which("7z") or "7z")
+    return "/opt/homebrew/bin/7z" if os.path.exists("/opt/homebrew/bin/7z") else (shutil.which("7z") or shutil.which("7za") or "7z")
 
-    base = extract_dir.resolve()
-    base.mkdir(parents=True, exist_ok=True)
+
+def _list_7z_members(archive_path: Path, resolved_bin: str) -> Tuple[List[str], int]:
     clean_env = _clean_subprocess_env()
     list_res = subprocess.run(
         [resolved_bin, "l", "-slt", "-p", str(archive_path)],
@@ -319,16 +342,65 @@ def _safe_extract_7z(archive_path: Path, extract_dir: Path, bin_cmd: str) -> Lis
             entry = line[7:].strip()
             if entry == str(archive_path):
                 continue
-            if entry.startswith(("/", "\\")) or ".." in Path(entry).parts:
-                raise ValueError(f"Unsafe traversal path in archive: {entry}")
-            target = (base / entry).resolve()
-            if target != base and not target.is_relative_to(base):
-                raise ValueError(f"Archive entry escapes target directory: {entry}")
             listed_paths.append(entry)
         elif line.startswith("Size = "):
             sz_raw = line[7:].strip()
             if sz_raw.isdigit():
                 total_uncompressed += int(sz_raw)
+    return listed_paths, total_uncompressed
+
+
+def _inspect_archive_members_readonly(archive_path: Path) -> List[str]:
+    """Reads member filenames from a local .zip/.7z/.rar archive without extracting it."""
+    ext = archive_path.suffix.lower()
+    try:
+        if ext == ".zip":
+            import zipfile
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                return [i.filename for i in zf.infolist() if not i.is_dir()]
+        if ext in (".7z", ".rar"):
+            bin_cmd = _resolve_7z_binary()
+            resolved_bin = bin_cmd if (bin_cmd and os.path.exists(bin_cmd)) else (shutil.which(bin_cmd or "") or "")
+            if not resolved_bin:
+                return []
+            listed, _ = _list_7z_members(archive_path, resolved_bin)
+            return listed
+    except Exception:
+        pass
+    return []
+
+
+def _safe_extract_7z(
+    archive_path: Path,
+    extract_dir: Path,
+    bin_cmd: str,
+    platform: str = "",
+    game_title: str = "",
+) -> List[str]:
+    """Inspects 7z/RAR archive members before non-interactive streaming extraction with platform & disk-space guards."""
+    resolved_bin = bin_cmd if (bin_cmd and os.path.exists(bin_cmd)) else (shutil.which(bin_cmd or "") or "")
+    if not resolved_bin:
+        raise RuntimeError("7z binary not installed")
+
+    base = extract_dir.resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    clean_env = _clean_subprocess_env()
+    raw_listed, total_uncompressed = _list_7z_members(archive_path, resolved_bin)
+
+    listed_paths: List[str] = []
+    for entry in raw_listed:
+        if entry.startswith(("/", "\\")) or ".." in Path(entry).parts:
+            raise ValueError(f"Unsafe traversal path in archive: {entry}")
+        target = (base / entry).resolve()
+        if target != base and not target.is_relative_to(base):
+            raise ValueError(f"Archive entry escapes target directory: {entry}")
+        listed_paths.append(entry)
+
+    if platform:
+        from .mirror_resolver import validate_archive_member_names
+        ok_plat, plat_reason = validate_archive_member_names(listed_paths, platform, game_title)
+        if not ok_plat:
+            raise ArchivePlatformMismatchError(plat_reason or f"Archive contents conflict with {platform}")
 
     free_bytes = shutil.disk_usage(str(base)).free
     if free_bytes < total_uncompressed + (256 * 1024 * 1024):
@@ -348,6 +420,25 @@ def _safe_extract_7z(archive_path: Path, extract_dir: Path, bin_cmd: str) -> Lis
     return listed_paths
 
 
+def _cleanup_rejected_archive_volumes(
+    archive_path: Path,
+    extra_cleanup_volumes: Optional[List[Path]] = None,
+    extract_dir: Optional[Path] = None,
+) -> None:
+    for vol in [archive_path] + list(extra_cleanup_volumes or []):
+        try:
+            if vol and Path(vol).exists() and Path(vol).is_file():
+                Path(vol).unlink(missing_ok=True)
+        except Exception:
+            pass
+    if extract_dir and extract_dir != archive_path.parent:
+        try:
+            if extract_dir.exists() and extract_dir.is_dir() and not any(extract_dir.iterdir()):
+                extract_dir.rmdir()
+        except Exception:
+            pass
+
+
 def extract_and_resolve_rom_files(
     archive_path: Path,
     game_title: str = "",
@@ -355,15 +446,13 @@ def extract_and_resolve_rom_files(
     extra_cleanup_volumes: Optional[List[Path]] = None,
 ) -> List[Path]:
     """
-    Safely extracts .zip, .7z, or .rar archives (honoring auto_extract & multi-part readiness)
+    Safely validates and extracts .zip, .7z, or .rar archives (honoring auto_extract & multi-part readiness)
     and returns ALL extracted playable ROM files or bundles, cleaning up redundant archive volumes.
     """
     try:
-        from .mirror_resolver import _stream_part_rank
+        from .mirror_resolver import _platform_conflicts, _stream_part_rank, validate_archive_member_names
 
         if not archive_path.exists():
-            return [archive_path]
-        if not _is_auto_extract_enabled():
             return [archive_path]
 
         ext = archive_path.suffix.lower()
@@ -377,6 +466,15 @@ def extract_and_resolve_rom_files(
             if not _has_sibling_archive_parts(archive_path):
                 return [archive_path]
 
+        if not _is_auto_extract_enabled():
+            if platform:
+                members = _inspect_archive_members_readonly(archive_path)
+                ok_plat, plat_reason = validate_archive_member_names(members, platform, game_title)
+                if not ok_plat:
+                    _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes)
+                    raise ArchivePlatformMismatchError(plat_reason or f"Archive contents conflict with {platform}")
+            return [archive_path]
+
         dest_dir = archive_path.parent
         plat_up = (platform or dest_dir.name or "").upper()
         is_folder_platform = plat_up in ("WINDOWS", "MACOS", "PS5")
@@ -389,23 +487,21 @@ def extract_and_resolve_rom_files(
         extracted_rel_paths: List[str] = []
         if ext == ".zip":
             try:
-                extracted_rel_paths = _safe_extract_zip(archive_path, extract_dir)
+                extracted_rel_paths = _safe_extract_zip(archive_path, extract_dir, platform=platform, game_title=game_title)
                 extracted_successfully = True
+            except ArchivePlatformMismatchError:
+                _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes, extract_dir)
+                raise
             except Exception as ze:
                 print(f"[AutoExtract Zip Error] {ze}")
         elif ext in (".7z", ".rar"):
             try:
-                if sys.platform == "win32":
-                    win_7z = [
-                        r"C:\OmniVault\bin\7z.exe",
-                        r"C:\Windows\System32\7z.exe",
-                        r"C:\Program Files\Python312-arm64\Scripts\7z.exe"
-                    ]
-                    cmd = next((c for c in win_7z if os.path.exists(c)), shutil.which("7z.exe") or shutil.which("7z") or "7z")
-                else:
-                    cmd = "/opt/homebrew/bin/7z" if os.path.exists("/opt/homebrew/bin/7z") else (shutil.which("7z") or shutil.which("7za") or "7z")
-                extracted_rel_paths = _safe_extract_7z(archive_path, extract_dir, cmd)
+                cmd = _resolve_7z_binary()
+                extracted_rel_paths = _safe_extract_7z(archive_path, extract_dir, cmd, platform=platform, game_title=game_title)
                 extracted_successfully = True
+            except ArchivePlatformMismatchError:
+                _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes, extract_dir)
+                raise
             except Exception as se:
                 print(f"[AutoExtract 7z/rar Error] {se}")
 
@@ -421,6 +517,8 @@ def extract_and_resolve_rom_files(
             if not p.exists():
                 continue
             if p.is_file() and p.suffix.lower() in VALID_ROM_EXTS and not p.name.endswith(".part"):
+                if platform and _platform_conflicts(p.name, platform, query_title=game_title):
+                    continue
                 if str(p) not in seen_resolved:
                     seen_resolved.add(str(p))
                     candidates.append((p, p.stat().st_size))
@@ -436,6 +534,8 @@ def extract_and_resolve_rom_files(
                             candidates.append((f, _bundle_size(f)))
                     elif f.is_file() and f.suffix.lower() in VALID_ROM_EXTS and not f.name.endswith(".part"):
                         if f.stat().st_mtime > now - 600 and f != archive_path:
+                            if platform and _platform_conflicts(f.name, platform, query_title=game_title):
+                                continue
                             candidates.append((f, f.stat().st_size))
             except Exception as e:
                 print(f"[Scan Extracted ROM Error]: {e}")
@@ -444,12 +544,7 @@ def extract_and_resolve_rom_files(
             candidates.sort(key=lambda c: (_stream_part_rank(c[0].name, "", c[0].name), -c[1], c[0].name.lower()))
             resolved_paths = [c[0] for c in candidates]
             if all(p != archive_path and p.suffix.lower() not in (".zip", ".7z", ".rar") for p in resolved_paths):
-                for vol in [archive_path] + list(extra_cleanup_volumes or []):
-                    try:
-                        if vol and Path(vol).exists() and Path(vol).is_file():
-                            Path(vol).unlink()
-                    except Exception as ue:
-                        print(f"[Archive unlink note]: {ue}")
+                _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes)
             return resolved_paths
 
         if is_folder_platform:
@@ -458,6 +553,8 @@ def extract_and_resolve_rom_files(
                     return [extract_dir]
             except Exception:
                 pass
+    except ArchivePlatformMismatchError:
+        raise
     except Exception as exc:
         print(f"[AutoExtract Fatal Guard]: {exc}")
 
@@ -924,6 +1021,8 @@ async def download_torrent_worker(
                 if candidates:
                     candidates.sort(key=lambda c: (_stream_part_rank(c[0].name, "", c[0].name), -c[1], c[0].name.lower()))
                     resolved_files = [c[0] for c in candidates]
+            except ArchivePlatformMismatchError:
+                raise
             except Exception as se:
                 print(f"[Torrent Scan Error]: {se}")
 
@@ -1145,6 +1244,7 @@ async def download_file_worker(
                 request_headers=get_download_headers(url),
                 fallback_filename=dest_path.name,
                 platform=platform,
+                game_title=game_title,
                 progress_cb=_on_stream_progress,
                 is_paused_cb=lambda: bool(download_id in DOWNLOAD_STATES and DOWNLOAD_STATES[download_id].get("status") == "paused"),
             )
