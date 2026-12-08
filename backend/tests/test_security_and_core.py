@@ -1360,6 +1360,219 @@ class SecurityAndCoreTests(unittest.TestCase):
             if Path(tmp_db).exists():
                 Path(tmp_db).unlink()
 
+    def test_download_integrity_and_http_resume_guards(self):
+        saved_states = dict(dl_svc.DOWNLOAD_STATES)
+        try:
+            class FakeStreamResp:
+                def __init__(self, status_code, headers, chunks):
+                    self.status_code = status_code
+                    self.headers = headers
+                    self._chunks = chunks
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    return False
+
+                async def aiter_bytes(self, chunk_size=65536):
+                    for ch in self._chunks:
+                        yield ch
+
+            class ScriptedHttpClient:
+                def __init__(self, responder):
+                    self._responder = responder
+                    self.requests = []
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    return False
+
+                def stream(self, method, url, headers=None):
+                    self.requests.append(dict(headers or {}))
+                    return self._responder(url, dict(headers or {}), len(self.requests))
+
+            def _make_zip_bytes(inner_name: str, payload: bytes) -> bytes:
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+                    zf.writestr(inner_name, payload)
+                return buf.getvalue()
+
+            # 1. HTTP 200 resume bug: pre-existing .part MUST be overwritten (wb), NOT appended (ab)
+            valid_zip = _make_zip_bytes("Game.sfc", b"S" * 4096)
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "Game.zip"
+                part = dest.with_suffix(".zip.part")
+                part.write_bytes(b"STALE_PARTIAL_BYTES" * 80)
+                c1 = ScriptedHttpClient(lambda u, h, n: FakeStreamResp(
+                    200,
+                    {"Content-Type": "application/zip", "Content-Length": str(len(valid_zip))},
+                    [valid_zip[:512], valid_zip[512:]],
+                ))
+                dl_svc.DOWNLOAD_STATES["d-200"] = {"id": "d-200", "status": "queued"}
+                with (
+                    patch.object(dl_svc.httpx, "AsyncClient", return_value=c1),
+                    patch.object(dl_svc, "update_db_download"),
+                    patch.object(dl_svc, "_is_auto_extract_enabled", return_value=True),
+                ):
+                    asyncio.run(dl_svc.download_file_worker(
+                        "d-200", "https://cdn.example/game.zip", dest, game_title="Game", platform="SNES", allow_failover=False
+                    ))
+                self.assertEqual(dl_svc.DOWNLOAD_STATES["d-200"]["status"], "completed")
+                extracted_sfc = Path(tmp) / "Game.sfc"
+                self.assertTrue(extracted_sfc.exists())
+                self.assertEqual(len(extracted_sfc.read_bytes()), 4096)
+                self.assertFalse(part.exists())
+
+            # 2a. Silent premature EOF -> Range reconnect -> HTTP 206 assembles exact valid file
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "SplitGame.zip"
+                split_zip = _make_zip_bytes("SplitGame.sfc", b"R" * 4096)
+                half = len(split_zip) // 2
+
+                def _split_resp(u, h, call_n):
+                    if call_n == 1:
+                        return FakeStreamResp(
+                            200,
+                            {"Content-Type": "application/zip", "Content-Length": str(len(split_zip))},
+                            [split_zip[:half]],
+                        )
+                    self.assertEqual(h.get("Range"), f"bytes={half}-")
+                    return FakeStreamResp(
+                        206,
+                        {
+                            "Content-Type": "application/zip",
+                            "Content-Length": str(len(split_zip) - half),
+                            "Content-Range": f"bytes {half}-{len(split_zip)-1}/{len(split_zip)}",
+                        },
+                        [split_zip[half:]],
+                    )
+
+                c2 = ScriptedHttpClient(_split_resp)
+                dl_svc.DOWNLOAD_STATES["d-eof-ok"] = {"id": "d-eof-ok", "status": "queued"}
+                with (
+                    patch.object(dl_svc.httpx, "AsyncClient", return_value=c2),
+                    patch.object(dl_svc, "update_db_download"),
+                    patch.object(dl_svc.asyncio, "sleep", return_value=None),
+                    patch.object(dl_svc, "_is_auto_extract_enabled", return_value=True),
+                ):
+                    asyncio.run(dl_svc.download_file_worker(
+                        "d-eof-ok", "https://cdn.example/split.zip", dest, game_title="SplitGame", platform="SNES", allow_failover=False
+                    ))
+                self.assertEqual(dl_svc.DOWNLOAD_STATES["d-eof-ok"]["status"], "completed")
+                self.assertEqual((Path(tmp) / "SplitGame.sfc").read_bytes(), b"R" * 4096)
+
+            # 2b. Persistent premature truncation fails with error & removes .part
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "Trunc.zip"
+                c3 = ScriptedHttpClient(lambda u, h, call_n: FakeStreamResp(
+                    200 if call_n == 1 else 206,
+                    {
+                        "Content-Type": "application/zip",
+                        "Content-Length": "4096" if call_n == 1 else "2048",
+                        **({"Content-Range": "bytes 2048-4095/4096"} if call_n > 1 else {}),
+                    },
+                    [b"PK\x03\x04" + b"X" * 2044] if call_n == 1 else [],
+                ))
+                dl_svc.DOWNLOAD_STATES["d-trunc"] = {"id": "d-trunc", "status": "queued"}
+                with (
+                    patch.object(dl_svc.httpx, "AsyncClient", return_value=c3),
+                    patch.object(dl_svc, "update_db_download"),
+                    patch.object(dl_svc.asyncio, "sleep", return_value=None),
+                ):
+                    asyncio.run(dl_svc.download_file_worker(
+                        "d-trunc", "https://cdn.example/trunc.zip", dest, game_title="Trunc", platform="SNES", allow_failover=False
+                    ))
+                self.assertEqual(dl_svc.DOWNLOAD_STATES["d-trunc"]["status"], "error")
+                self.assertFalse(dest.exists())
+                self.assertFalse(dest.with_suffix(".zip.part").exists())
+
+            # 3. HTML error page disguised as application/octet-stream is rejected
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "HtmlFake.sfc"
+                html_payload = b"<!DOCTYPE html><html><head><title>404</title></head><body>Not found</body></html>" + b" " * 1500
+                c4 = ScriptedHttpClient(lambda u, h, n: FakeStreamResp(
+                    200,
+                    {"Content-Type": "application/octet-stream", "Content-Length": str(len(html_payload))},
+                    [html_payload],
+                ))
+                dl_svc.DOWNLOAD_STATES["d-html"] = {"id": "d-html", "status": "queued"}
+                with patch.object(dl_svc.httpx, "AsyncClient", return_value=c4), patch.object(dl_svc, "update_db_download"):
+                    asyncio.run(dl_svc.download_file_worker(
+                        "d-html", "https://cdn.example/fake.sfc", dest, game_title="HtmlFake", platform="SNES", allow_failover=False
+                    ))
+                self.assertEqual(dl_svc.DOWNLOAD_STATES["d-html"]["status"], "error")
+                self.assertIn("webpage/error text", dl_svc.DOWNLOAD_STATES["d-html"]["error_message"])
+                self.assertFalse(dest.exists())
+
+            # 4. Misnamed ZIP archive served with .nsp extension auto-renames via PK magic & extracts cleanly
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "Misnamed.nsp"
+                nsp_inside = b"PFS0" + (b"\x00" * 1_100_000)
+                zip_misnamed = _make_zip_bytes("RealGame [Base].nsp", nsp_inside)
+                c5 = ScriptedHttpClient(lambda u, h, n: FakeStreamResp(
+                    200,
+                    {"Content-Type": "application/octet-stream", "Content-Length": str(len(zip_misnamed))},
+                    [zip_misnamed],
+                ))
+                dl_svc.DOWNLOAD_STATES["d-mis"] = {"id": "d-mis", "status": "queued"}
+                with (
+                    patch.object(dl_svc.httpx, "AsyncClient", return_value=c5),
+                    patch.object(dl_svc, "update_db_download"),
+                    patch.object(dl_svc, "_is_auto_extract_enabled", return_value=True),
+                ):
+                    asyncio.run(dl_svc.download_file_worker(
+                        "d-mis", "https://cdn.example/misnamed.nsp", dest, game_title="RealGame", platform="Switch2", allow_failover=False
+                    ))
+                self.assertEqual(dl_svc.DOWNLOAD_STATES["d-mis"]["status"], "completed")
+                self.assertTrue((Path(tmp) / "RealGame [Base].nsp").exists())
+
+            # 5. raise_on_corrupt=True raises DownloadIntegrityError and deletes corrupt ZIP
+            with tempfile.TemporaryDirectory() as tmp:
+                bad_zip = Path(tmp) / "Broken.zip"
+                bad_zip.write_bytes(b"PK\x03\x04CORRUPT_BODY" * 200)
+                with self.assertRaises(dl_svc.DownloadIntegrityError):
+                    extract_and_resolve_rom_files(bad_zip, "Broken", "SNES", raise_on_corrupt=True)
+                self.assertFalse(bad_zip.exists())
+
+            # 6. Cloud chunk iterator detects silent premature EOF, Range-resumes cleanly, and rejects HTML
+            class CloudFakeClient:
+                def stream(self, method, url, headers=None):
+                    rng = (headers or {}).get("Range", "")
+                    if rng == "bytes=1024-":
+                        return FakeStreamResp(206, {"Content-Range": "bytes 1024-2047/2048"}, [b"B" * 1024])
+                    return FakeStreamResp(200, {}, [b"Z" * 1024])
+
+            async def _collect_cloud():
+                init_r = FakeStreamResp(200, {}, [b"A" * 1024])
+                out = bytearray()
+                async for ch in cloud_svc._iter_source_chunks_resumable(
+                    CloudFakeClient(), "https://cdn.example/c.bin", {}, init_r, 2048, chunk_size=1024
+                ):
+                    out.extend(ch)
+                return bytes(out)
+
+            with patch.object(cloud_svc.asyncio, "sleep", return_value=None):
+                assembled = asyncio.run(_collect_cloud())
+            self.assertEqual(len(assembled), 2048)
+            self.assertEqual(assembled[:1024], b"A" * 1024)
+            self.assertEqual(assembled[1024:], b"B" * 1024)
+
+            async def _collect_html():
+                init_r = FakeStreamResp(200, {}, [b"<html><body>Denied</body></html>"])
+                async for _ in cloud_svc._iter_source_chunks_resumable(
+                    CloudFakeClient(), "https://cdn.example/c.bin", {}, init_r, 32, chunk_size=1024
+                ):
+                    pass
+
+            with self.assertRaises(ValueError):
+                asyncio.run(_collect_html())
+        finally:
+            dl_svc.DOWNLOAD_STATES.clear()
+            dl_svc.DOWNLOAD_STATES.update(saved_states)
+
 
 if __name__ == "__main__":
     unittest.main()

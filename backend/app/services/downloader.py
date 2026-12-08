@@ -30,6 +30,135 @@ class ArchivePlatformMismatchError(ValueError):
     """Raised when an archive's inner contents belong to a different platform than requested."""
 
 
+class DownloadIntegrityError(ValueError):
+    """Raised when a downloaded file is truncated, HTML/error text, or fails container/archive integrity checks."""
+
+
+def detect_html_or_error_payload(head_bytes: bytes) -> Optional[str]:
+    """Detects disguised HTML webpages, XML error bodies, or plaintext CDN errors in downloaded bytes."""
+    if not head_bytes:
+        return None
+    sample = head_bytes[:512].lstrip(b"\xef\xbb\xbf \t\r\n\x00").lower()
+    if not sample:
+        return None
+    starts_markers = (
+        (b"<!doctype html", "HTML doctype"),
+        (b"<html", "HTML document"),
+        (b"<?xml", "XML error document"),
+        (b"<head", "HTML head"),
+        (b"<body", "HTML body"),
+        (b"<script", "HTML script"),
+        (b'{"error', "JSON error payload"),
+        (b'{"status":"error', "JSON error payload"),
+        (b'{"status": "error', "JSON error payload"),
+        (b"404 not found", "404 Not Found"),
+        (b"403 forbidden", "403 Forbidden"),
+        (b"502 bad gateway", "502 Bad Gateway"),
+        (b"503 service unavailable", "503 Service Unavailable"),
+        (b"access denied", "Access Denied"),
+    )
+    for prefix, label in starts_markers:
+        if sample.startswith(prefix):
+            return label
+    if b"<html" in sample and (b"<body" in sample or b"<head" in sample or b"<title" in sample):
+        return "HTML interstitial page"
+    if b"just a moment..." in sample and b"cloudflare" in sample:
+        return "Cloudflare challenge page"
+    return None
+
+
+def detect_archive_extension_from_magic(head_bytes: bytes) -> Optional[str]:
+    """Identifies ZIP/RAR/7z archive magic bytes when a mirror serves an archive with the wrong extension."""
+    if not head_bytes:
+        return None
+    if head_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return ".zip"
+    if head_bytes.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")):
+        return ".rar"
+    if head_bytes.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return ".7z"
+    return None
+
+
+def validate_downloaded_file_integrity(
+    file_path: Path,
+    expected_size: int = 0,
+    platform: str = "",
+    is_multipart_volume: bool = False,
+    expected_ext: Optional[str] = None,
+) -> None:
+    """
+    Verifies byte completeness, rejects disguised HTML/error pages, and validates
+    container/ROM magic headers before accepting a download as complete.
+    """
+    if not file_path.exists() or not file_path.is_file():
+        raise DownloadIntegrityError("Downloaded file does not exist on disk")
+
+    file_size = file_path.stat().st_size
+    if expected_size > 0 and file_size != expected_size:
+        raise DownloadIntegrityError(
+            f"Incomplete download: received {file_size:,} of {expected_size:,} bytes"
+        )
+
+    ext = (expected_ext if expected_ext is not None else file_path.suffix).lower()
+    if ext and not ext.startswith("."):
+        ext = f".{ext}"
+
+    is_disc = ext in (".pkg", ".iso", ".wux", ".rvz", ".chd", ".nsp", ".xci", ".nsz", ".nup", ".god")
+    if is_disc and file_size < 1_000_000:
+        raise DownloadIntegrityError(
+            f"Downloaded disc/package file is only {file_size:,} bytes (incomplete or blocked)"
+        )
+    if file_size < 1024:
+        raise DownloadIntegrityError(f"Downloaded file is suspiciously small ({file_size} bytes)")
+
+    with open(file_path, "rb") as fh:
+        head = fh.read(512)
+
+    html_reason = detect_html_or_error_payload(head)
+    if html_reason:
+        raise DownloadIntegrityError(f"Mirror served webpage/error text instead of ROM binary ({html_reason})")
+
+    if is_multipart_volume:
+        return
+
+    if ext == ".zip":
+        if not head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+            raise DownloadIntegrityError("Downloaded ZIP archive has an invalid header")
+        import zipfile
+        try:
+            with zipfile.ZipFile(file_path, "r") as zf:
+                zf.infolist()
+        except Exception as exc:
+            raise DownloadIntegrityError(f"Downloaded ZIP archive is corrupt or truncated: {exc}") from exc
+    elif ext == ".rar":
+        if not head.startswith(b"Rar!"):
+            raise DownloadIntegrityError("Downloaded RAR archive has an invalid header")
+    elif ext == ".7z":
+        if not head.startswith(b"7z\xbc\xaf\x27\x1c"):
+            raise DownloadIntegrityError("Downloaded 7z archive has an invalid header")
+    elif ext in (".nsp", ".nsz"):
+        if head[:4] != b"PFS0":
+            raise DownloadIntegrityError(f"Downloaded {ext.upper()} file has invalid PFS0 header")
+    elif ext == ".xci":
+        if file_size < 0x104:
+            raise DownloadIntegrityError("Downloaded XCI image is truncated")
+        with open(file_path, "rb") as fh:
+            fh.seek(0x100)
+            sig = fh.read(4)
+        if sig != b"HEAD":
+            raise DownloadIntegrityError("Downloaded XCI image has invalid HEAD signature")
+    elif ext == ".chd":
+        if head[:8] != b"MComprHD":
+            raise DownloadIntegrityError("Downloaded CHD image has invalid MComprHD header")
+    elif ext == ".rvz":
+        if head[:4] != b"RVZ\x01":
+            raise DownloadIntegrityError("Downloaded RVZ image has invalid RVZ header")
+    elif ext == ".pkg":
+        if head[:4] not in (b"\x7fCNT", b"\x7fPKG"):
+            raise DownloadIntegrityError("Downloaded PKG file has invalid header")
+
+
 def mark_url_failed(url: str) -> None:
     clean = (url or "").strip()
     if clean:
@@ -406,6 +535,7 @@ def _safe_extract_7z(
     if free_bytes < total_uncompressed + (256 * 1024 * 1024):
         raise RuntimeError("Insufficient disk space to auto-extract archive")
 
+    pre_existing = {entry for entry in listed_paths if (base / entry).exists()}
     ext_res = subprocess.run(
         [resolved_bin, "x", "-y", "-bd", "-p", f"-o{base}", str(archive_path)],
         stdin=subprocess.DEVNULL,
@@ -416,6 +546,15 @@ def _safe_extract_7z(
         env=clean_env,
     )
     if ext_res.returncode != 0:
+        for entry in listed_paths:
+            if entry in pre_existing:
+                continue
+            cand = (base / entry).resolve()
+            if cand != base and cand.is_relative_to(base) and cand.exists() and cand.is_file():
+                try:
+                    cand.unlink(missing_ok=True)
+                except Exception:
+                    pass
         raise RuntimeError(f"Extraction failed: {(ext_res.stderr or ext_res.stdout or '').strip()[:200]}")
     return listed_paths
 
@@ -444,6 +583,7 @@ def extract_and_resolve_rom_files(
     game_title: str = "",
     platform: str = "",
     extra_cleanup_volumes: Optional[List[Path]] = None,
+    raise_on_corrupt: bool = False,
 ) -> List[Path]:
     """
     Safely validates and extracts .zip, .7z, or .rar archives (honoring auto_extract & multi-part readiness)
@@ -493,7 +633,16 @@ def extract_and_resolve_rom_files(
                 _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes, extract_dir)
                 raise
             except Exception as ze:
+                import zipfile
+                import zlib
+                ze_low = str(ze).lower()
+                is_zip_corrupt = isinstance(ze, (zipfile.BadZipFile, zlib.error, EOFError)) or any(
+                    tok in ze_low for tok in ("bad crc", "corrupt", "not a zip", "truncated", "unexpected end")
+                )
                 print(f"[AutoExtract Zip Error] {ze}")
+                if raise_on_corrupt and is_zip_corrupt:
+                    _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes, extract_dir)
+                    raise DownloadIntegrityError(f"Corrupt or incomplete ZIP archive: {ze}") from ze
         elif ext in (".7z", ".rar"):
             try:
                 cmd = _resolve_7z_binary()
@@ -503,7 +652,12 @@ def extract_and_resolve_rom_files(
                 _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes, extract_dir)
                 raise
             except Exception as se:
+                se_low = str(se).lower()
+                non_corrupt_markers = ("7z binary not installed", "insufficient disk space", "wrong password", "password", "encrypted")
                 print(f"[AutoExtract 7z/rar Error] {se}")
+                if raise_on_corrupt and not any(tok in se_low for tok in non_corrupt_markers):
+                    _cleanup_rejected_archive_volumes(archive_path, extra_cleanup_volumes, extract_dir)
+                    raise DownloadIntegrityError(f"Corrupt or incomplete archive extraction: {se}") from se
 
         if not extracted_successfully:
             return [archive_path]
@@ -553,7 +707,7 @@ def extract_and_resolve_rom_files(
                     return [extract_dir]
             except Exception:
                 pass
-    except ArchivePlatformMismatchError:
+    except (ArchivePlatformMismatchError, DownloadIntegrityError):
         raise
     except Exception as exc:
         print(f"[AutoExtract Fatal Guard]: {exc}")
@@ -915,6 +1069,7 @@ async def download_torrent_worker(
             "--dht-entry-point6=dht.transmissionbt.com:6881",
             "--bt-enable-lpd=true",
             "--follow-torrent=mem",
+            "--check-integrity=true",
             tracker_arg,
             magnet_or_torrent
         ]
@@ -979,7 +1134,10 @@ async def download_torrent_worker(
                 # 1. First extract any new archive files (.zip, .7z, .rar)
                 new_archives = [
                     f for f in dest_dir.rglob("*")
-                    if f.is_file() and f.suffix.lower() in (".zip", ".7z", ".rar") and (f not in existing_files or f.stat().st_mtime > now - 600)
+                    if f.is_file()
+                    and f.suffix.lower() in (".zip", ".7z", ".rar")
+                    and not Path(str(f) + ".aria2").exists()
+                    and (f not in existing_files or f.stat().st_mtime > now - 600)
                 ]
                 if new_archives:
                     ext_state = {"status": "downloading", "speed": "0 MB/s", "eta": "Extracting archive..."}
@@ -990,7 +1148,7 @@ async def download_torrent_worker(
                     sibling_vols = [a for a in new_archives if a != arc and a.parent == arc.parent and is_multipart_archive_path(a)[0]]
                     resolved_from_archives.extend(
                         await asyncio.to_thread(
-                            extract_and_resolve_rom_files, arc, game_title, platform, sibling_vols or None
+                            extract_and_resolve_rom_files, arc, game_title, platform, sibling_vols or None, True
                         )
                     )
 
@@ -1004,6 +1162,8 @@ async def download_torrent_worker(
                         continue
                     is_new = f not in existing_files or f.stat().st_mtime > now - 600
                     if not is_new:
+                        continue
+                    if f.is_file() and Path(str(f) + ".aria2").exists():
                         continue
                     if plat_up == "MACOS" and f.is_dir() and f.suffix.lower() == ".app":
                         seen_cand_paths.add(str(f))
@@ -1021,7 +1181,9 @@ async def download_torrent_worker(
                 if candidates:
                     candidates.sort(key=lambda c: (_stream_part_rank(c[0].name, "", c[0].name), -c[1], c[0].name.lower()))
                     resolved_files = [c[0] for c in candidates]
-            except ArchivePlatformMismatchError:
+                elif any(f.is_file() and f.name.endswith(".aria2") and f not in existing_files for f in dest_dir.rglob("*")):
+                    raise DownloadIntegrityError("BitTorrent transfer incomplete (.aria2 control files remain)")
+            except (ArchivePlatformMismatchError, DownloadIntegrityError):
                 raise
             except Exception as se:
                 print(f"[Torrent Scan Error]: {se}")
@@ -1267,6 +1429,9 @@ async def download_file_worker(
             return
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        # Never resume Mirror 2 on top of Mirror 1's partial file during failover
+        if failover_depth > 0 and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
 
         state = {
             "status": "downloading",
@@ -1282,148 +1447,271 @@ async def download_file_worker(
         # Check existing bytes if resuming
         if temp_path.exists():
             downloaded = temp_path.stat().st_size
-            
-        headers = get_download_headers(url)
-        if downloaded > 0:
-            headers["Range"] = f"bytes={downloaded}-"
-            
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
-            async with client.stream("GET", url, headers=headers) as response:
-                if response.status_code in (200, 206):
-                    c_type = response.headers.get("Content-Type", "").lower()
-                    if any(h in c_type for h in ("text/html", "text/xml", "application/xhtml+xml")):
-                        raise ValueError(f"Target mirror returned HTML webpage ({c_type}) instead of binary ROM stream")
-                    
-                    content_length = response.headers.get("Content-Length")
-                    if content_length:
-                        total_size = downloaded + int(content_length)
-                    else:
-                        total_size = 0
-                        
-                    mode = "ab" if downloaded > 0 else "wb"
-                    with open(temp_path, mode) as f:
-                        last_update = time.time()
-                        bytes_since_update = 0
-                        
-                        async for chunk in response.aiter_bytes(chunk_size=65536):
-                            if download_id in DOWNLOAD_STATES and DOWNLOAD_STATES[download_id].get("status") == "paused":
-                                return
-                                
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            bytes_since_update += len(chunk)
-                            
-                            now = time.time()
-                            if now - last_update >= 0.5:
-                                elapsed = now - last_update
-                                speed_bps = bytes_since_update / elapsed
-                                speed_mb = speed_bps / (1024 * 1024)
-                                progress = min(100.0, round((downloaded / total_size) * 100, 1)) if total_size > 0 else 0.0
-                                
-                                remaining_bytes = max(0, total_size - downloaded) if total_size > 0 else 0
-                                eta_secs = int(remaining_bytes / speed_bps) if (speed_bps > 0 and total_size > 0) else 0
-                                eta_str = f"{eta_secs}s" if eta_secs < 60 else f"{eta_secs//60}m {eta_secs%60}s"
-                                
-                                state = {
+
+        dl_timeout = httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0)
+        max_reconnects = 6
+        reconnects = 0
+        adopted_cd = False
+
+        async with httpx.AsyncClient(timeout=dl_timeout, follow_redirects=True) as client:
+            while True:
+                headers = get_download_headers(url)
+                if downloaded > 0:
+                    headers["Range"] = f"bytes={downloaded}-"
+
+                try:
+                    async with client.stream("GET", url, headers=headers) as response:
+                        if response.status_code == 416 and downloaded > 0:
+                            temp_path.unlink(missing_ok=True)
+                            downloaded = 0
+                            total_size = 0
+                            if reconnects >= max_reconnects:
+                                raise RuntimeError("HTTP 416 Range Not Satisfiable")
+                            reconnects += 1
+                            continue
+
+                        if response.status_code not in (200, 206):
+                            raise RuntimeError(f"HTTP {response.status_code}")
+
+                        c_type = response.headers.get("Content-Type", "").lower()
+                        if any(h in c_type for h in ("text/html", "text/xml", "application/xhtml+xml")):
+                            raise ValueError(f"Target mirror returned HTML webpage ({c_type}) instead of binary ROM stream")
+
+                        if not adopted_cd and downloaded == 0:
+                            adopted_cd = True
+                            cd = response.headers.get("Content-Disposition") or ""
+                            if cd:
+                                safe_cd_name = resolve_safe_cloud_filename(dest_path.name, cd, url, platform)
+                                if safe_cd_name and safe_cd_name != dest_path.name:
+                                    from .mirror_resolver import _platform_conflicts
+                                    if _platform_conflicts(safe_cd_name, platform, query_title=game_title):
+                                        raise ValueError(f"Mirror returned wrong-platform file '{safe_cd_name}' for {platform}")
+                                    old_temp = temp_path
+                                    dest_path = dest_path.parent / safe_cd_name
+                                    temp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+                                    if old_temp != temp_path and old_temp.exists():
+                                        old_temp.unlink(missing_ok=True)
+
+                        raw_cl = response.headers.get("Content-Length") or ""
+                        resp_cl = int(raw_cl) if raw_cl.isdigit() else 0
+
+                        if response.status_code == 200:
+                            # Server ignored Range and sent from byte 0 — overwrite cleanly instead of appending
+                            downloaded = 0
+                            mode = "wb"
+                            if resp_cl > 0:
+                                total_size = resp_cl
+                        else:
+                            c_range = response.headers.get("Content-Range") or ""
+                            m_cr = re.search(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", c_range, re.IGNORECASE)
+                            if m_cr:
+                                range_start = int(m_cr.group(1))
+                                if downloaded > 0 and range_start != downloaded:
+                                    temp_path.unlink(missing_ok=True)
+                                    downloaded = 0
+                                    total_size = 0
+                                    reconnects += 1
+                                    if reconnects > max_reconnects:
+                                        raise DownloadIntegrityError("Mirror returned mismatched Content-Range offset")
+                                    continue
+                                if m_cr.group(3).isdigit():
+                                    total_size = int(m_cr.group(3))
+                                elif resp_cl > 0:
+                                    total_size = downloaded + resp_cl
+                            elif resp_cl > 0 and total_size <= 0:
+                                total_size = downloaded + resp_cl
+                            mode = "ab" if downloaded > 0 else "wb"
+
+                        wrote_first_chunk = downloaded > 0
+                        with open(temp_path, mode) as f:
+                            last_update = time.time()
+                            bytes_since_update = 0
+
+                            async for chunk in response.aiter_bytes(chunk_size=65536):
+                                if download_id in DOWNLOAD_STATES and DOWNLOAD_STATES[download_id].get("status") == "paused":
+                                    return
+                                if not chunk:
+                                    continue
+                                if not wrote_first_chunk:
+                                    wrote_first_chunk = True
+                                    html_reason = detect_html_or_error_payload(chunk)
+                                    if html_reason:
+                                        f.close()
+                                        temp_path.unlink(missing_ok=True)
+                                        raise DownloadIntegrityError(
+                                            f"Mirror served webpage/error text instead of ROM binary ({html_reason})"
+                                        )
+
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                bytes_since_update += len(chunk)
+
+                                now = time.time()
+                                if now - last_update >= 0.5:
+                                    elapsed = now - last_update
+                                    speed_bps = bytes_since_update / elapsed
+                                    speed_mb = speed_bps / (1024 * 1024)
+                                    progress = min(99.9, round((downloaded / total_size) * 100, 1)) if total_size > 0 else 0.0
+
+                                    remaining_bytes = max(0, total_size - downloaded) if total_size > 0 else 0
+                                    eta_secs = int(remaining_bytes / speed_bps) if (speed_bps > 0 and total_size > 0) else 0
+                                    eta_str = f"{eta_secs}s" if eta_secs < 60 else f"{eta_secs//60}m {eta_secs%60}s"
+
+                                    state = {
+                                        "status": "downloading",
+                                        "progress": progress,
+                                        "downloaded_bytes": downloaded,
+                                        "total_bytes": total_size,
+                                        "speed": f"{speed_mb:.1f} MB/s",
+                                        "eta": eta_str
+                                    }
+                                    DOWNLOAD_STATES[download_id].update(state)
+                                    update_db_download(download_id, state)
+
+                                    last_update = now
+                                    bytes_since_update = 0
+
+                        downloaded = temp_path.stat().st_size if temp_path.exists() else downloaded
+                        if total_size > 0 and downloaded < total_size:
+                            if downloaded > 0 and reconnects < max_reconnects:
+                                reconnects += 1
+                                rec_state = {
                                     "status": "downloading",
-                                    "progress": progress,
+                                    "progress": min(99.9, round((downloaded / total_size) * 100, 1)),
                                     "downloaded_bytes": downloaded,
                                     "total_bytes": total_size,
-                                    "speed": f"{speed_mb:.1f} MB/s",
-                                    "eta": eta_str
+                                    "speed": "0 MB/s",
+                                    "eta": f"Reconnecting ({reconnects}/{max_reconnects})...",
                                 }
-                                DOWNLOAD_STATES[download_id].update(state)
-                                update_db_download(download_id, state)
-                                
-                                last_update = now
-                                bytes_since_update = 0
-                                
-                    # Finished successfully!
-                    if temp_path.exists():
-                        file_size = temp_path.stat().st_size
-                        ext = dest_path.suffix.lower()
-                        is_disc = ext in (".pkg", ".iso", ".wux", ".rvz", ".chd", ".nsp", ".xci", ".nup", ".god")
-                        if is_disc and file_size < 1_000_000:
-                            temp_path.unlink()
-                            raise ValueError(f"Downloaded disc/package file is only {file_size} bytes (invalid dump or blocked download)")
-                        elif file_size < 1024:
-                            temp_path.unlink()
-                            raise ValueError(f"Downloaded file is suspiciously small ({file_size} bytes)")
-                        temp_path.rename(dest_path)
-                        
-                    # Defer multi-part extraction until the final part arrives; extract off the event loop
-                    is_waiting_part = bool(part_group_id and part_index is not None and part_total is not None and part_index < part_total)
-                    if part_group_id:
-                        grp = PART_GROUPS.setdefault(part_group_id, {"failed": False, "completed_paths": []})
-                        grp.setdefault("completed_paths", []).append(str(dest_path))
+                                DOWNLOAD_STATES[download_id].update(rec_state)
+                                update_db_download(download_id, rec_state)
+                                await asyncio.sleep(min(8.0, float(2 ** (reconnects - 1))))
+                                continue
+                            raise DownloadIntegrityError(
+                                f"Download truncated at {downloaded:,} of {total_size:,} bytes"
+                            )
+                        break
+                except (httpx.HTTPError, httpx.TimeoutException) as net_exc:
+                    if download_id in DOWNLOAD_STATES and DOWNLOAD_STATES[download_id].get("status") == "paused":
+                        return
+                    downloaded = temp_path.stat().st_size if temp_path.exists() else downloaded
+                    if downloaded > 0 and reconnects < max_reconnects and (total_size <= 0 or downloaded < total_size):
+                        reconnects += 1
+                        rec_state = {
+                            "status": "downloading",
+                            "progress": min(99.9, round((downloaded / total_size) * 100, 1)) if total_size > 0 else 0.0,
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": total_size,
+                            "speed": "0 MB/s",
+                            "eta": f"Resuming after drop ({reconnects}/{max_reconnects})...",
+                        }
+                        DOWNLOAD_STATES[download_id].update(rec_state)
+                        update_db_download(download_id, rec_state)
+                        await asyncio.sleep(min(8.0, float(2 ** (reconnects - 1))))
+                        continue
+                    raise net_exc
 
-                    if is_waiting_part:
-                        resolved_rom_paths = [dest_path]
-                    else:
-                        ext_state = {"status": "downloading", "speed": "0 MB/s", "eta": "Extracting archive..."}
-                        if download_id in DOWNLOAD_STATES:
-                            DOWNLOAD_STATES[download_id].update(ext_state)
-                        update_db_download(download_id, ext_state)
+        # Auto-detect misnamed archives & strictly validate byte/container integrity before promotion
+        if temp_path.exists():
+            with open(temp_path, "rb") as mfh:
+                magic16 = mfh.read(16)
+            magic_arc_ext = detect_archive_extension_from_magic(magic16)
+            is_mp_dest, mp_vol_num = is_multipart_archive_path(dest_path)
+            if (
+                magic_arc_ext
+                and dest_path.suffix.lower() not in (".zip", ".rar", ".7z", ".vpk", ".apk", ".jar")
+                and not is_mp_dest
+            ):
+                dest_path = dest_path.with_suffix(magic_arc_ext)
+            is_mp_vol = bool(is_mp_dest and (mp_vol_num is None or mp_vol_num > 1))
+            validate_downloaded_file_integrity(
+                temp_path,
+                expected_size=total_size,
+                platform=platform,
+                is_multipart_volume=is_mp_vol,
+                expected_ext=dest_path.suffix.lower(),
+            )
+            temp_path.replace(dest_path)
+        elif not dest_path.exists():
+            raise DownloadIntegrityError("Download produced no output file on disk")
 
-                        extract_target = dest_path
-                        extra_vols: List[Path] = []
-                        if part_group_id and not PART_GROUPS.get(part_group_id, {}).get("failed"):
-                            group_paths = [Path(p) for p in PART_GROUPS.get(part_group_id, {}).get("completed_paths", []) if Path(p).exists()]
-                            mp_vols = []
-                            for gp in group_paths:
-                                is_mp, vnum = is_multipart_archive_path(gp)
-                                if is_mp:
-                                    mp_vols.append((vnum if vnum is not None else 999, gp))
-                            if len(mp_vols) > 1:
-                                mp_vols.sort(key=lambda it: it[0])
-                                extract_target = mp_vols[0][1]
-                                extra_vols = [it[1] for it in mp_vols[1:]]
+        # Defer multi-part extraction until the final part arrives; extract off the event loop
+        is_waiting_part = bool(part_group_id and part_index is not None and part_total is not None and part_index < part_total)
+        if part_group_id:
+            grp = PART_GROUPS.setdefault(part_group_id, {"failed": False, "completed_paths": []})
+            grp.setdefault("completed_paths", []).append(str(dest_path))
 
-                        resolved_rom_paths = await asyncio.to_thread(
-                            extract_and_resolve_rom_files,
-                            extract_target,
-                            game_title,
-                            platform,
-                            extra_vols or None,
-                        )
-                    final_rom_path = resolved_rom_paths[0]
-                    stored_dest, display_fname = await _finalize_cloud_api_uploads_if_needed(
-                        download_id, resolved_rom_paths, platform, dest_meta
-                    )
-                    if dest_meta and dest_meta.get("mode") == "mount" and dest_meta.get("evict_local_after_sync"):
-                        from .cloud_storage_service import schedule_cloud_mount_eviction
-                        for rp in resolved_rom_paths:
-                            schedule_cloud_mount_eviction(rp)
-                    if is_waiting_part and (not dest_meta or dest_meta.get("target_id") == "local"):
-                        eta_label = f"Part {part_index}/{part_total} ready (awaiting remaining parts)"
-                    else:
-                        eta_label = (
-                            f"Saved to {dest_meta['target_label']}"
-                            if (dest_meta and dest_meta.get("target_id") != "local")
-                            else "Complete"
-                        )
+        if is_waiting_part:
+            resolved_rom_paths = [dest_path]
+        else:
+            ext_state = {"status": "downloading", "speed": "0 MB/s", "eta": "Extracting archive..."}
+            if download_id in DOWNLOAD_STATES:
+                DOWNLOAD_STATES[download_id].update(ext_state)
+            update_db_download(download_id, ext_state)
 
-                    final_state = {
-                        "status": "completed",
-                        "progress": 100.0,
-                        "downloaded_bytes": total_size,
-                        "total_bytes": total_size,
-                        "speed": "0 MB/s",
-                        "eta": eta_label,
-                        "filename": display_fname or final_rom_path.name,
-                        "destination_path": stored_dest
-                    }
-                    if download_id in DOWNLOAD_STATES:
-                        DOWNLOAD_STATES[download_id].update(final_state)
-                    update_db_download(download_id, final_state)
-                    try:
-                        from ..routers.downloads import invalidate_installed_cache
-                        invalidate_installed_cache()
-                    except Exception:
-                        pass
-                    return
-                else:
-                    raise Exception(f"HTTP {response.status_code}")
+            extract_target = dest_path
+            extra_vols: List[Path] = []
+            if part_group_id and not PART_GROUPS.get(part_group_id, {}).get("failed"):
+                group_paths = [Path(p) for p in PART_GROUPS.get(part_group_id, {}).get("completed_paths", []) if Path(p).exists()]
+                mp_vols = []
+                for gp in group_paths:
+                    is_mp, vnum = is_multipart_archive_path(gp)
+                    if is_mp:
+                        mp_vols.append((vnum if vnum is not None else 999, gp))
+                if len(mp_vols) > 1:
+                    mp_vols.sort(key=lambda it: it[0])
+                    extract_target = mp_vols[0][1]
+                    extra_vols = [it[1] for it in mp_vols[1:]]
+
+            resolved_rom_paths = await asyncio.to_thread(
+                extract_and_resolve_rom_files,
+                extract_target,
+                game_title,
+                platform,
+                extra_vols or None,
+                True,
+            )
+        final_rom_path = resolved_rom_paths[0]
+        stored_dest, display_fname = await _finalize_cloud_api_uploads_if_needed(
+            download_id, resolved_rom_paths, platform, dest_meta
+        )
+        if dest_meta and dest_meta.get("mode") == "mount" and dest_meta.get("evict_local_after_sync"):
+            from .cloud_storage_service import schedule_cloud_mount_eviction
+            for rp in resolved_rom_paths:
+                schedule_cloud_mount_eviction(rp)
+        if is_waiting_part and (not dest_meta or dest_meta.get("target_id") == "local"):
+            eta_label = f"Part {part_index}/{part_total} ready (awaiting remaining parts)"
+        else:
+            eta_label = (
+                f"Saved to {dest_meta['target_label']}"
+                if (dest_meta and dest_meta.get("target_id") != "local")
+                else "Complete"
+            )
+
+        actual_bytes = (
+            final_rom_path.stat().st_size
+            if (final_rom_path.exists() and final_rom_path.is_file())
+            else (total_size or downloaded)
+        )
+        final_state = {
+            "status": "completed",
+            "progress": 100.0,
+            "downloaded_bytes": actual_bytes,
+            "total_bytes": actual_bytes,
+            "speed": "0 MB/s",
+            "eta": eta_label,
+            "filename": display_fname or final_rom_path.name,
+            "destination_path": stored_dest
+        }
+        if download_id in DOWNLOAD_STATES:
+            DOWNLOAD_STATES[download_id].update(final_state)
+        update_db_download(download_id, final_state)
+        try:
+            from ..routers.downloads import invalidate_installed_cache
+            invalidate_installed_cache()
+        except Exception:
+            pass
+        return
     except asyncio.CancelledError:
         if download_id in DOWNLOAD_STATES:
             state = {"status": "paused", "speed": "0 MB/s"}
@@ -1431,6 +1719,7 @@ async def download_file_worker(
             update_db_download(download_id, state)
         return
     except Exception as e:
+        temp_path.unlink(missing_ok=True)
         print(f"[Downloader Error] {orig_url} -> {e}")
         mark_url_failed(orig_url)
         if url and url != orig_url:

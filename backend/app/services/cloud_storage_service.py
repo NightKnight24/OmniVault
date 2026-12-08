@@ -2266,11 +2266,31 @@ async def _iter_source_chunks_resumable(
     chunk_size: int = 131072,
     max_reconnects: int = 5,
 ) -> AsyncIterator[bytes]:
-    """Streams upstream chunks and transparently reconnects via HTTP Range if a large CDN stream drops mid-transfer."""
+    """Streams upstream chunks and transparently reconnects via HTTP Range on network drops or premature EOF."""
+    from .downloader import detect_html_or_error_payload
+
     sent = 0
     resp_ctx = None
     cur_resp = initial_response
     reconnects = 0
+
+    async def _reconnect_at(offset: int):
+        nonlocal resp_ctx, cur_resp
+        if resp_ctx is not None:
+            await resp_ctx.__aexit__(None, None, None)
+            resp_ctx = None
+        range_headers = dict(request_headers)
+        range_headers["Range"] = f"bytes={offset}-"
+        resp_ctx = dl_client.stream("GET", source_url, headers=range_headers)
+        cur_resp = await resp_ctx.__aenter__()
+        if cur_resp.status_code != 206:
+            raise RuntimeError(f"Mirror failed Range resume at byte {offset}: HTTP {cur_resp.status_code}")
+        c_range = cur_resp.headers.get("Content-Range") or ""
+        m_cr = re.search(r"bytes\s+(\d+)-", c_range, re.IGNORECASE)
+        if m_cr and int(m_cr.group(1)) != offset:
+            raise RuntimeError(
+                f"Mirror returned mismatched Content-Range start {m_cr.group(1)} (expected {offset})"
+            )
 
     try:
         while True:
@@ -2280,8 +2300,22 @@ async def _iter_source_chunks_resumable(
                         return
                     if not piece:
                         continue
+                    if sent == 0:
+                        html_reason = detect_html_or_error_payload(piece)
+                        if html_reason:
+                            raise ValueError(
+                                f"Mirror served webpage/error text instead of ROM binary ({html_reason})"
+                            )
                     sent += len(piece)
                     yield piece
+
+                if total_bytes > 0 and sent < total_bytes:
+                    if sent > 0 and reconnects < max_reconnects:
+                        reconnects += 1
+                        await asyncio.sleep(min(8.0, float(2 ** (reconnects - 1))))
+                        await _reconnect_at(sent)
+                        continue
+                    raise RuntimeError(f"Upstream stream truncated at {sent:,}/{total_bytes:,} bytes")
                 return
             except (httpx.HTTPError, httpx.TimeoutException) as exc:
                 if is_paused_cb and is_paused_cb():
@@ -2290,15 +2324,7 @@ async def _iter_source_chunks_resumable(
                     raise exc
                 reconnects += 1
                 await asyncio.sleep(min(8.0, float(2 ** (reconnects - 1))))
-                if resp_ctx is not None:
-                    await resp_ctx.__aexit__(None, None, None)
-                    resp_ctx = None
-                range_headers = dict(request_headers)
-                range_headers["Range"] = f"bytes={sent}-"
-                resp_ctx = dl_client.stream("GET", source_url, headers=range_headers)
-                cur_resp = await resp_ctx.__aenter__()
-                if cur_resp.status_code != 206:
-                    raise RuntimeError(f"Mirror failed Range resume at byte {sent}: HTTP {cur_resp.status_code}")
+                await _reconnect_at(sent)
     finally:
         if resp_ctx is not None:
             await resp_ctx.__aexit__(None, None, None)
@@ -2409,6 +2435,9 @@ async def _stream_response_to_rclone_rcat(
         if is_paused_cb and is_paused_cb():
             await _terminate_async_proc(proc)
             return {"status": "paused"}
+        if total_bytes > 0 and sent != total_bytes:
+            await _terminate_async_proc(proc)
+            raise RuntimeError(f"Cloud stream truncated at {sent:,}/{total_bytes:,} bytes — upload aborted")
 
         proc.stdin.close()
         if hasattr(proc.stdin, "wait_closed"):
@@ -2630,6 +2659,8 @@ async def stream_url_to_cloud_api(
                             return {"status": "paused"}
                         if put_resp.status_code not in (200, 201, 204):
                             raise RuntimeError(f"WebDAV PUT upload failed: HTTP {put_resp.status_code}")
+                        if total_bytes > 0 and sent != total_bytes:
+                            raise RuntimeError(f"WebDAV stream truncated at {sent:,}/{total_bytes:,} bytes")
 
                         return {
                             "status": "completed",
@@ -2771,6 +2802,10 @@ async def stream_url_to_cloud_api(
                     if is_paused_cb and is_paused_cb():
                         return {"status": "paused"}
 
+                    if total_bytes > 0 and (sent + len(ram_buf)) != total_bytes:
+                        raise RuntimeError(
+                            f"Upstream stream truncated at {sent + len(ram_buf):,}/{total_bytes:,} bytes — cloud upload aborted"
+                        )
                     final_total = total_bytes if total_bytes > 0 else (sent + len(ram_buf))
                     if final_total < 1024:
                         raise ValueError(f"Streamed file is suspiciously small ({final_total} bytes)")
@@ -2785,6 +2820,8 @@ async def stream_url_to_cloud_api(
                         if progress_cb:
                             elapsed = max(time.monotonic() - t0, 0.01)
                             progress_cb(sent, final_total, (len(slice_bytes) / (1024 * 1024)) / elapsed)
+                    if total_bytes > 0 and sent != total_bytes:
+                        raise RuntimeError(f"Cloud upload incomplete: sent {sent:,}/{total_bytes:,} bytes")
                     total_bytes = final_total
 
         return {
@@ -2906,6 +2943,8 @@ async def upload_file_to_cloud_api(
                     if progress_cb:
                         elapsed = max(time.monotonic() - t0, 0.01)
                         progress_cb(sent, total_bytes, (len(chunk) / (1024 * 1024)) / elapsed)
+            if total_bytes > 0 and sent != total_bytes:
+                raise RuntimeError(f"Cloud file upload incomplete: sent {sent:,}/{total_bytes:,} bytes")
 
         return {
             "provider": CLOUD_PROVIDER_META[pid]["name"],
