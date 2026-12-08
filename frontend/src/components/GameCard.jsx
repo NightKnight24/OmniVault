@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Star, Download, Search, Sparkles, Heart, Gamepad2 } from 'lucide-react';
+import { Star, Download, Search, Sparkles, Heart, Gamepad2, AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
 import { playClick, playCoin, playFavoriteSound } from '../utils/soundEffects';
 
 const PLATFORM_COLORS = {
@@ -47,7 +47,7 @@ const formatSize = (mb) => {
   return `${Number(mb).toFixed(1)} MB`;
 };
 
-export default function GameCard({ game, onSelect, onQuickDownload, onToggleFavorite }) {
+export default function GameCard({ game, onSelect, onQuickDownload, onToggleFavorite, isCheckingAvailability = false }) {
   const badgeColor = PLATFORM_COLORS[game.platform] || 'bg-cyan-900/40 text-cyan-300 border-cyan-500/40';
   const platformGradient = PLATFORM_GRADIENTS[game.platform] || 'from-slate-950 via-slate-900 to-cyan-950';
 
@@ -81,10 +81,23 @@ export default function GameCard({ game, onSelect, onQuickDownload, onToggleFavo
     if (onToggleFavorite) onToggleFavorite(game);
   };
 
+  const dlStatus =
+    game.download_status ||
+    (game.direct_download_url || game.magnet_uri
+      ? 'available'
+      : game.mirror_status === 'unavailable'
+      ? 'unavailable'
+      : 'unverified');
+
   const handleDownloadClick = (e) => {
     e.stopPropagation();
-    playCoin();
-    onQuickDownload(game);
+    if (dlStatus === 'available') {
+      playCoin();
+      onQuickDownload(game);
+    } else {
+      playClick();
+      onSelect(game);
+    }
   };
 
   const handleImageError = () => {
@@ -176,6 +189,30 @@ export default function GameCard({ game, onSelect, onQuickDownload, onToggleFavo
           <Heart className={`w-3.5 h-3.5 ${game.is_favorite ? 'fill-white' : ''}`} />
         </button>
 
+        {/* Download Availability Badge (Bottom Left of Image) */}
+        <div className="absolute bottom-2.5 left-2.5 z-10">
+          {isCheckingAvailability ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-900/85 backdrop-blur-md border border-cyan-500/40 text-cyan-300 text-[10px] font-bold shadow">
+              <Loader2 className="w-2.5 h-2.5 animate-spin" />
+              <span>Scanning...</span>
+            </span>
+          ) : dlStatus === 'available' ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-950/85 backdrop-blur-md border border-emerald-500/40 text-emerald-300 text-[10px] font-bold shadow">
+              <CheckCircle2 className="w-2.5 h-2.5" />
+              <span>{game.mirror_count > 0 ? `${game.mirror_count} Mirrors` : 'Download Ready'}</span>
+            </span>
+          ) : dlStatus === 'unavailable' ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-950/85 backdrop-blur-md border border-rose-500/40 text-rose-300 text-[10px] font-bold shadow">
+              <AlertCircle className="w-2.5 h-2.5" />
+              <span>No Downloads</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-md border border-amber-500/30 text-amber-300/90 text-[10px] font-bold shadow">
+              <span>Catalog Only</span>
+            </span>
+          )}
+        </div>
+
         {/* Rating Badge (Bottom Right of Image) */}
         {Number(game.rating) > 0 && (
           <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-md border border-white/10 text-amber-400 text-xs font-bold shadow">
@@ -212,10 +249,28 @@ export default function GameCard({ game, onSelect, onQuickDownload, onToggleFavo
 
           <button
             onClick={handleDownloadClick}
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-cyan-500 hover:text-black text-cyan-400 border border-slate-700 transition-all hover:scale-110 cursor-pointer"
-            title="Download ROM"
+            className={`p-1.5 rounded-lg border transition-all hover:scale-110 cursor-pointer ${
+              dlStatus === 'available'
+                ? 'bg-slate-800 hover:bg-cyan-500 hover:text-black text-cyan-400 border-slate-700'
+                : dlStatus === 'unavailable'
+                ? 'bg-rose-950/40 hover:bg-rose-900/60 text-rose-300/80 border-rose-500/30'
+                : 'bg-slate-900 hover:bg-slate-700 text-slate-400 hover:text-cyan-300 border-white/10'
+            }`}
+            title={
+              dlStatus === 'available'
+                ? 'Download ROM'
+                : dlStatus === 'unavailable'
+                ? 'No verified downloads found — click to inspect or add custom source'
+                : 'Catalog entry — click to scan BYOS mirrors'
+            }
           >
-            <Download className="w-3.5 h-3.5" />
+            {dlStatus === 'available' ? (
+              <Download className="w-3.5 h-3.5" />
+            ) : dlStatus === 'unavailable' ? (
+              <AlertCircle className="w-3.5 h-3.5" />
+            ) : (
+              <Search className="w-3.5 h-3.5" />
+            )}
           </button>
         </div>
       </div>

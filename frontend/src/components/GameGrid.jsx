@@ -1,7 +1,7 @@
 import React from 'react';
 import GameCard from './GameCard';
 import Pagination from './Pagination';
-import { SlidersHorizontal, Compass, RefreshCw, Database } from 'lucide-react';
+import { SlidersHorizontal, Compass, RefreshCw, Database, CheckCircle2, Search, Loader2 } from 'lucide-react';
 
 export default function GameGrid({
   games,
@@ -26,6 +26,11 @@ export default function GameGrid({
   isLoading = false,
   onSyncPlatform,
   syncingPlatform = null,
+  availableOnly = false,
+  setAvailableOnly,
+  onCheckPageAvailability,
+  isCheckingPageAvailability = false,
+  checkingAvailabilityIds,
   globalVaultTotal = 0,
   pagination,
 }) {
@@ -38,6 +43,7 @@ export default function GameGrid({
     selectedPlayers !== 'ALL' ||
     selectedEsrb !== 'ALL' ||
     selectedDecade !== 'ALL' ||
+    Boolean(availableOnly) ||
     !!searchTerm;
 
   const familyLabels = {
@@ -117,6 +123,11 @@ export default function GameGrid({
                   Era: {selectedDecade}s
                 </span>
               )}
+              {availableOnly && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs font-semibold">
+                  Downloadable Only
+                </span>
+              )}
               {searchTerm && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-slate-800 border border-white/10 text-white text-xs font-semibold">
                   Search: &ldquo;{searchTerm}&rdquo;
@@ -135,6 +146,39 @@ export default function GameGrid({
 
         {/* Refresh, Resync Catalog & Sort Controls */}
         <div className="flex flex-wrap items-center gap-2">
+          {setAvailableOnly && (
+            <button
+              type="button"
+              onClick={() => setAvailableOnly(!availableOnly)}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                availableOnly
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60 shadow-sm'
+                  : 'bg-slate-900 hover:bg-slate-800 border-white/10 text-slate-300'
+              }`}
+              title="Only show titles with verified downloads or BYOS mirrors"
+            >
+              <CheckCircle2 className={`w-3.5 h-3.5 ${availableOnly ? 'text-emerald-400' : 'text-slate-400'}`} />
+              <span>Downloadable Only</span>
+            </button>
+          )}
+
+          {onCheckPageAvailability && games.length > 0 && (
+            <button
+              type="button"
+              onClick={onCheckPageAvailability}
+              disabled={isCheckingPageAvailability}
+              className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-cyan-500/30 text-xs font-bold text-cyan-300 flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+              title="Scan BYOS sources to verify which titles on this page currently have downloads"
+            >
+              {isCheckingPageAvailability ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              ) : (
+                <Search className="w-3.5 h-3.5 text-cyan-400" />
+              )}
+              <span>{isCheckingPageAvailability ? 'Scanning Page...' : 'Check Page Downloads'}</span>
+            </button>
+          )}
+
           {onRefreshView && (
             <button
               type="button"
@@ -238,6 +282,7 @@ export default function GameGrid({
                 onSelect={onSelectGame}
                 onQuickDownload={onQuickDownload}
                 onToggleFavorite={onToggleFavorite}
+                isCheckingAvailability={Boolean(checkingAvailabilityIds && checkingAvailabilityIds.has(game.id))}
               />
             ))}
           </div>

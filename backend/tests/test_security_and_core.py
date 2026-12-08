@@ -1573,6 +1573,149 @@ class SecurityAndCoreTests(unittest.TestCase):
             dl_svc.DOWNLOAD_STATES.clear()
             dl_svc.DOWNLOAD_STATES.update(saved_states)
 
+    def test_byos_scraper_timeout_resilience_and_availability_status(self):
+        # 1. search_all_sources isolates slow/hanging BYOS sources via per_source_timeout
+        fast_src = {"id": "fast-src", "name": "FastBYOS", "url": "https://fast.example", "adapter": "wp_hoster", "platforms": ["SNES"]}
+        slow_src = {"id": "slow-src", "name": "SlowBYOS", "url": "https://slow.example", "adapter": "wp_hoster", "platforms": ["SNES"]}
+
+        async def _fake_scrape_src(src, query, platform=None, limit=10, strict=False):
+            if src["id"] == "slow-src":
+                await asyncio.sleep(30.0)
+                return []
+            return [{
+                "title": "Chrono Trigger [Base]",
+                "platform": platform or "SNES",
+                "filename": "Chrono_Trigger.zip",
+                "direct_url": "https://cdn.example/ct.zip",
+                "source_id": "fast-src",
+                "source_name": "FastBYOS",
+                "file_size_mb": 4.2,
+                "is_direct_downloadable": True,
+                "match_score": 1.0,
+            }]
+
+        with (
+            patch("app.services.mirror_resolver.list_mirror_sources", return_value=[slow_src, fast_src]),
+            patch.object(mirror_resolver, "scrape_source", side_effect=_fake_scrape_src),
+        ):
+            res = asyncio.run(mirror_resolver.search_all_sources("Chrono Trigger", platform="SNES", per_source_timeout=0.15))
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["source_id"], "fast-src")
+
+        # 2. POST /api/scrape/search preserves BYOS results even if provider search fails/times out
+        from app.routers import scrape as scrape_router
+
+        async def _slow_prov(*args, **kwargs):
+            raise asyncio.TimeoutError()
+
+        async def _fast_mirrors(*args, **kwargs):
+            return [{
+                "title": "Chrono Trigger",
+                "direct_url": "https://cdn.example/ct.zip",
+                "source_id": "fast-src",
+                "source_name": "FastBYOS",
+                "file_size_mb": 4.2,
+                "is_web_hoster": False,
+            }]
+
+        with (
+            patch("app.services.mirror_resolver.list_mirror_sources", return_value=[fast_src]),
+            patch("app.routers.scrape.search_all_providers", side_effect=_slow_prov),
+            patch.object(mirror_resolver, "search_all_sources", side_effect=_fast_mirrors),
+            patch("app.routers.scrape.scrape_game_metadata", return_value={
+                "genre": "RPG", "release_year": 1995, "rating": 9.5, "rating_count": 100,
+                "description": "Classic RPG", "box_art_2d": "", "box_art_3d": "", "backdrop": "",
+                "trailer_url": "", "screenshots": [],
+            }),
+        ):
+            client = TestClient(app)
+            r_scrape = client.post("/api/scrape/search", headers=AUTH_HEADERS, json={"query": "Chrono Trigger", "platform": "SNES"})
+        self.assertEqual(r_scrape.status_code, 200)
+        body = r_scrape.json()
+        self.assertEqual(body["byos_sources_queried"], 1)
+        self.assertEqual(len(body["results"]), 1)
+        self.assertEqual(body["results"][0]["source"], "FastBYOS")
+
+        # 3. Persistent mirror_status tracking, available_only filter & batch check-availability
+        from app import database as db_mod
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+            tmp_db = tf.name
+        old_db_path = db_mod.DB_PATH
+        try:
+            conn = sqlite3.connect(tmp_db)
+            conn.executescript("""
+                CREATE TABLE games (
+                    id TEXT PRIMARY KEY, title TEXT, slug TEXT, platform TEXT, platform_name TEXT,
+                    genre TEXT, release_year INTEGER, developer TEXT, publisher TEXT,
+                    rating REAL DEFAULT 0.0, rating_count INTEGER DEFAULT 0, description TEXT,
+                    box_art_2d TEXT, box_art_3d TEXT, backdrop TEXT, trailer_url TEXT, screenshots TEXT,
+                    direct_download_url TEXT, magnet_uri TEXT, file_size_mb REAL DEFAULT 0.0,
+                    rom_format TEXT, is_featured INTEGER DEFAULT 0
+                );
+                CREATE TABLE favorites (game_id TEXT PRIMARY KEY);
+                CREATE TABLE user_ratings (game_id TEXT PRIMARY KEY, rating REAL, review TEXT);
+            """)
+            db_mod.ensure_games_extended_columns(conn=conn, force=True)
+            conn.execute(
+                "INSERT INTO games (id, title, slug, platform, platform_name, genre, rom_format) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("sw2-avail", "Donkey Kong Bananza", "sw2-avail", "Switch2", "Nintendo Switch 2", "Platformer", "nsp"),
+            )
+            conn.execute(
+                "INSERT INTO games (id, title, slug, platform, platform_name, genre, rom_format) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("sw2-none", "Vaporware Fantasy", "sw2-none", "Switch2", "Nintendo Switch 2", "RPG", "nsp"),
+            )
+            conn.commit()
+            conn.close()
+
+            def _open_tmp():
+                c = sqlite3.connect(tmp_db)
+                c.row_factory = sqlite3.Row
+                return c
+
+            async def _fake_get_mirrors(title, platform, source_id=None):
+                if "Donkey Kong" in title:
+                    return [{
+                        "id": "m1", "title": title, "platform": platform, "filename": "DKB.nsp",
+                        "format": "NSP", "direct_url": "https://1fichier.com/?dkb001", "source_id": "nswvault",
+                        "source_name": "NSWVault", "quality": "Verified", "file_size_mb": 5120.0,
+                        "is_direct": True, "is_realdebrid": True, "is_torrent": False, "is_web_hoster": False,
+                    }]
+                return []
+
+            with (
+                patch.object(db_mod, "DB_PATH", Path(tmp_db)),
+                patch("app.routers.games.get_db_connection", side_effect=_open_tmp),
+                patch.object(mirror_resolver, "get_rom_mirrors", side_effect=_fake_get_mirrors),
+            ):
+                client = TestClient(app)
+                # Before scanning: both unverified
+                r_all = client.get("/api/games?platform=Switch2", headers=AUTH_HEADERS)
+                self.assertEqual(r_all.status_code, 200)
+                self.assertTrue(all(g["download_status"] == "unverified" for g in r_all.json()["games"]))
+
+                # Batch check availability
+                r_chk = client.post(
+                    "/api/games/check-availability",
+                    headers=AUTH_HEADERS,
+                    json={"game_ids": ["sw2-avail", "sw2-none"]},
+                )
+                self.assertEqual(r_chk.status_code, 200)
+                chk_map = r_chk.json()["results"]
+                self.assertEqual(chk_map["sw2-avail"]["download_status"], "available")
+                self.assertEqual(chk_map["sw2-none"]["download_status"], "unavailable")
+
+                # available_only=true returns only sw2-avail
+                r_only = client.get("/api/games?platform=Switch2&available_only=true", headers=AUTH_HEADERS)
+                self.assertEqual(r_only.status_code, 200)
+                only_games = r_only.json()["games"]
+                self.assertEqual([g["id"] for g in only_games], ["sw2-avail"])
+                self.assertEqual(only_games[0]["mirror_count"], 1)
+        finally:
+            db_mod.DB_PATH = old_db_path
+            db_mod._EXTENDED_SCHEMA_READY_PATH = None
+            if Path(tmp_db).exists():
+                Path(tmp_db).unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

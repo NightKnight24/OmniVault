@@ -656,6 +656,7 @@ def _append_game_filters(
     search: Optional[str],
     featured_only: Optional[bool],
     favorites_only: Optional[bool],
+    available_only: Optional[bool] = False,
 ) -> tuple:
     clauses: List[str] = []
     params: List[Any] = []
@@ -732,6 +733,15 @@ def _append_game_filters(
     if isinstance(favorites_only, bool) and favorites_only:
         clauses.append("f.game_id IS NOT NULL")
 
+    if isinstance(available_only, bool) and available_only:
+        clauses.append(
+            "("
+            "(g.direct_download_url IS NOT NULL AND TRIM(g.direct_download_url) != '') "
+            "OR (g.magnet_uri IS NOT NULL AND TRIM(g.magnet_uri) != '') "
+            "OR (g.mirror_status = 'available' AND COALESCE(g.mirror_count, 0) > 0)"
+            ")"
+        )
+
     if not clauses:
         return "", []
     return " AND " + " AND ".join(clauses), params
@@ -753,6 +763,7 @@ def list_games(
     sort: Optional[str] = "rating_desc",
     featured_only: Optional[bool] = False,
     favorites_only: Optional[bool] = False,
+    available_only: Optional[bool] = False,
     page: int = 1,
     page_size: int = 24,
 ):
@@ -783,6 +794,7 @@ def list_games(
             search=q_search,
             featured_only=featured_only,
             favorites_only=favorites_only,
+            available_only=available_only,
         )
 
         sql = f"""
@@ -873,6 +885,133 @@ def get_favorites_count():
     count = cursor.fetchone()[0]
     conn.close()
     return {"favorites_count": count}
+
+
+@router.post("/check-availability")
+async def check_games_availability(payload: Dict[str, Any] = Body(...)):
+    """
+    Batch-checks download availability across a page of game IDs against BYOS mirrors & catalog URLs,
+    persisting mirror_status ('available'/'unavailable') & mirror_count for instant card indicators.
+    """
+    import asyncio
+    from ..services.mirror_resolver import _has_positive_platform_evidence, _platform_conflicts
+
+    raw_ids = payload.get("game_ids") or []
+    force = bool(payload.get("force", False))
+    seen: set = set()
+    game_ids: List[str] = []
+    for raw_id in raw_ids:
+        gid = str(raw_id or "").strip()
+        if gid and gid not in seen:
+            seen.add(gid)
+            game_ids.append(gid)
+        if len(game_ids) >= 24:
+            break
+
+    if not game_ids:
+        return {"results": {}}
+
+    ensure_games_extended_columns()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    placeholders = ",".join("?" for _ in game_ids)
+    cursor.execute(
+        f"""
+        SELECT id, title, platform, direct_download_url, magnet_uri, file_size_mb,
+               mirror_status, mirror_count, mirrors_checked_at
+        FROM games
+        WHERE id IN ({placeholders})
+        """,
+        game_ids,
+    )
+    rows = cursor.fetchall()
+    conn.close()
+
+    results: Dict[str, Dict[str, Any]] = {}
+    to_check = []
+    for r in rows:
+        gid = r["id"]
+        plat = r["platform"]
+        title = r["title"]
+        cat_url = str(r["direct_download_url"] or "").strip()
+        mag_url = str(r["magnet_uri"] or "").strip()
+        existing_status = str(r["mirror_status"] or "").strip().lower()
+        existing_count = int(r["mirror_count"] or 0)
+
+        has_valid_cat = False
+        for candidate_u in (cat_url, mag_url):
+            if not candidate_u:
+                continue
+            p_up = (plat or "").strip().upper()
+            conflicts = _platform_conflicts(urllib.parse.unquote(candidate_u), plat, query_title=title)
+            if not conflicts and candidate_u.startswith("magnet:") and p_up and p_up not in ("ALL", "RETRO", "WINDOWS"):
+                if not _has_positive_platform_evidence(urllib.parse.unquote(candidate_u), plat):
+                    conflicts = True
+            if not conflicts:
+                has_valid_cat = True
+                break
+
+        if not force and existing_status in ("available", "unavailable") and r["mirrors_checked_at"]:
+            dl_stat = "available" if (has_valid_cat or (existing_status == "available" and existing_count > 0)) else "unavailable"
+            results[gid] = {
+                "download_status": dl_stat,
+                "mirror_status": existing_status,
+                "mirror_count": existing_count,
+                "file_size_mb": float(r["file_size_mb"] or 0.0),
+            }
+            continue
+
+        to_check.append((r, has_valid_cat))
+
+    if to_check:
+        sem = asyncio.Semaphore(4)
+
+        async def _probe_row(row_tuple):
+            r, has_valid_cat = row_tuple
+            gid = r["id"]
+            title = r["title"]
+            plat = r["platform"]
+            async with sem:
+                try:
+                    mirrors = await asyncio.wait_for(
+                        mirror_resolver.get_rom_mirrors(title, plat),
+                        timeout=12.0,
+                    )
+                except Exception:
+                    mirrors = []
+
+            count = len(mirrors) + (1 if (has_valid_cat and not mirrors) else 0)
+            m_stat = "available" if count > 0 else "unavailable"
+            best_sz = next(
+                (float(m.get("file_size_mb") or 0.0) for m in mirrors if float(m.get("file_size_mb") or 0.0) > 0),
+                0.0,
+            )
+            cur_sz = float(r["file_size_mb"] or 0.0)
+            new_sz = best_sz if best_sz > 0 else (0.0 if (count == 0 and not has_valid_cat) else cur_sz)
+            return gid, m_stat, count, new_sz
+
+        checked_items = await asyncio.gather(*[_probe_row(rt) for rt in to_check])
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        for gid, m_stat, count, new_sz in checked_items:
+            cursor.execute(
+                """
+                UPDATE games
+                SET mirror_status = ?, mirror_count = ?, file_size_mb = ?, mirrors_checked_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (m_stat, count, new_sz, gid),
+            )
+            results[gid] = {
+                "download_status": m_stat,
+                "mirror_status": m_stat,
+                "mirror_count": count,
+                "file_size_mb": new_sz,
+            }
+        conn.commit()
+        conn.close()
+
+    return {"results": results}
 
 @router.post("/{game_id}/favorite")
 def toggle_favorite(game_id: str):
@@ -1311,13 +1450,22 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
     Aggregates verified live mirrors from user-configured BYOS sources and indexers on-demand for any game,
     or scrapes a single specified source_id directly inside OmniVault.
     """
+    ensure_games_extended_columns()
     conn = get_db_connection()
     cursor = conn.cursor()
+    g_cols = {r[1] for r in cursor.execute("PRAGMA table_info(games)").fetchall()}
+    if "mirror_status" not in g_cols:
+        cursor.execute("ALTER TABLE games ADD COLUMN mirror_status TEXT DEFAULT ''")
+    if "mirror_count" not in g_cols:
+        cursor.execute("ALTER TABLE games ADD COLUMN mirror_count INTEGER DEFAULT 0")
+    if "mirrors_checked_at" not in g_cols:
+        cursor.execute("ALTER TABLE games ADD COLUMN mirrors_checked_at TIMESTAMP DEFAULT NULL")
     cursor.execute("""
         SELECT id, title, platform, direct_download_url, magnet_uri, file_size_mb, rom_format
         FROM games WHERE id = ?
     """, (game_id,))
     row = cursor.fetchone()
+    conn.commit()
     conn.close()
 
     if not row:
@@ -1356,24 +1504,30 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
                 "rank": len(mirrors) + 1
             })
 
-    # Update verified file_size_mb or clear stale cached sizes when 0 valid mirrors exist
+    # Update verified file_size_mb and persistent download availability status when un-scoped
     resolved_file_size_mb = float(row["file_size_mb"] or 0.0)
     best_mirror_sz = next((float(m.get("file_size_mb") or 0.0) for m in mirrors if float(m.get("file_size_mb") or 0.0) > 0), 0.0)
-    if best_mirror_sz > 0:
-        resolved_file_size_mb = best_mirror_sz
-        if abs(best_mirror_sz - float(row["file_size_mb"] or 0.0)) > 0.01:
-            conn = get_db_connection()
-            cursor = conn.cursor()
-            cursor.execute("UPDATE games SET file_size_mb = ? WHERE id = ?", (best_mirror_sz, game_id))
-            conn.commit()
-            conn.close()
-    elif not source_id and not mirrors and resolved_file_size_mb > 0:
-        resolved_file_size_mb = 0.0
+    mirror_count = len(mirrors)
+    mirror_status = "available" if mirror_count > 0 else "unavailable"
+    if not source_id:
+        if best_mirror_sz > 0:
+            resolved_file_size_mb = best_mirror_sz
+        elif not mirrors and resolved_file_size_mb > 0:
+            resolved_file_size_mb = 0.0
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("UPDATE games SET file_size_mb = 0.0 WHERE id = ?", (game_id,))
+        cursor.execute(
+            """
+            UPDATE games
+            SET file_size_mb = ?, mirror_status = ?, mirror_count = ?, mirrors_checked_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (resolved_file_size_mb, mirror_status, mirror_count, game_id),
+        )
         conn.commit()
         conn.close()
+    elif best_mirror_sz > 0:
+        resolved_file_size_mb = best_mirror_sz
 
     rd_active = is_realdebrid_active()
     rd_unlocked = sum(1 for m in mirrors if m.get("is_realdebrid"))
@@ -1391,7 +1545,10 @@ async def get_game_mirrors(game_id: str, source_id: Optional[str] = Query(None))
         "title": title,
         "platform": platform,
         "file_size_mb": resolved_file_size_mb,
-        "total_mirrors": len(mirrors),
+        "mirror_status": mirror_status,
+        "mirror_count": mirror_count,
+        "download_status": mirror_status,
+        "total_mirrors": mirror_count,
         "mirrors": mirrors,
         "total_streams": len(mirrors),
         "streams": mirrors,

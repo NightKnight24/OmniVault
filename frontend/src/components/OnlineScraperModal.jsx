@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Search, Compass, Plus, Loader2, Check, Database, Sliders, Magnet, Download } from 'lucide-react';
+import { X, Search, Compass, Plus, Loader2, Check, Database, Sliders, Magnet, Download, ExternalLink } from 'lucide-react';
 import { scrapeSearch, importScrapedGame } from '../services/api';
 
 const SCRAPER_PLATFORMS = [
@@ -47,6 +47,7 @@ export default function OnlineScraperModal({ isOpen, onClose, onGameImported, on
   const [importedIds, setImportedIds] = useState(new Set());
   const [queuedIds, setQueuedIds] = useState(new Set());
   const [searched, setSearched] = useState(false);
+  const [byosSourcesCount, setByosSourcesCount] = useState(null);
 
   if (!isOpen) return null;
 
@@ -59,6 +60,7 @@ export default function OnlineScraperModal({ isOpen, onClose, onGameImported, on
     try {
       const data = await scrapeSearch(query, platform);
       setResults(data.results || []);
+      setByosSourcesCount(typeof data.byos_sources_queried === 'number' ? data.byos_sources_queried : null);
     } catch (err) {
       console.error(err);
       alert('Failed to search online sources. Please check your network connection.');
@@ -180,6 +182,25 @@ export default function OnlineScraperModal({ isOpen, onClose, onGameImported, on
 
         {/* Results Viewport */}
         <div className="flex-1 overflow-y-auto p-5 space-y-3">
+          {!loading && searched && byosSourcesCount !== null && (
+            <div className="px-3.5 py-2 rounded-xl bg-slate-900/90 border border-white/10 flex items-center justify-between text-xs text-slate-300">
+              <span>
+                {byosSourcesCount > 0
+                  ? `Searched ${byosSourcesCount} configured BYOS mirror source${byosSourcesCount === 1 ? '' : 's'} + indexers`
+                  : 'No BYOS mirror sources enabled for this platform yet.'}
+              </span>
+              {byosSourcesCount === 0 && onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="text-cyan-400 hover:text-cyan-300 font-bold underline cursor-pointer"
+                >
+                  Add Sources
+                </button>
+              )}
+            </div>
+          )}
+
           {loading && (
             <div className="py-16 text-center text-slate-400 flex flex-col items-center gap-3">
               <Loader2 className="w-8 h-8 animate-spin text-violet-400" />
@@ -237,8 +258,12 @@ export default function OnlineScraperModal({ isOpen, onClose, onGameImported, on
                         </span>
                       )}
                       {item.release_year ? <span className="text-xs text-slate-400">{item.release_year}</span> : null}
-                      <span className="text-xs text-slate-500">•</span>
-                      <span className="text-[11px] text-cyan-400 font-mono">{item.file_size_mb} MB</span>
+                      {Number(item.file_size_mb) > 0 && (
+                        <>
+                          <span className="text-xs text-slate-500">•</span>
+                          <span className="text-[11px] text-cyan-400 font-mono">{item.file_size_mb} MB</span>
+                        </>
+                      )}
                     </div>
                     <h4 className="text-sm font-bold text-white truncate">{item.title}</h4>
                     <p className="text-xs text-slate-400 truncate max-w-md">{item.description}</p>
@@ -247,18 +272,29 @@ export default function OnlineScraperModal({ isOpen, onClose, onGameImported, on
 
                 <div className="flex items-center gap-2 shrink-0">
                   {hasDownload && (
-                    <button
-                      onClick={() => handleDownload(item)}
-                      disabled={isQueued}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                        isQueued
-                          ? 'bg-cyan-950 text-cyan-300 border border-cyan-500/40'
-                          : 'bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-black shadow-glow-cyan hover:scale-105'
-                      }`}
-                    >
-                      {isQueued ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
-                      <span>{isQueued ? 'Queued' : 'Download'}</span>
-                    </button>
+                    item.is_web_hoster && item.direct_download_url ? (
+                      <button
+                        type="button"
+                        onClick={() => window.open(item.direct_download_url, '_blank', 'noopener,noreferrer')}
+                        className="px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer bg-purple-500/20 hover:bg-purple-500/30 text-purple-200 border border-purple-500/40"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open Hoster</span>
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => handleDownload(item)}
+                        disabled={isQueued}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                          isQueued
+                            ? 'bg-cyan-950 text-cyan-300 border border-cyan-500/40'
+                            : 'bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-black shadow-glow-cyan hover:scale-105'
+                        }`}
+                      >
+                        {isQueued ? <Check className="w-3.5 h-3.5" /> : <Download className="w-3.5 h-3.5" />}
+                        <span>{isQueued ? 'Queued' : 'Download'}</span>
+                      </button>
+                    )
                   )}
 
                   <button

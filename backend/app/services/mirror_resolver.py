@@ -1896,7 +1896,7 @@ class MirrorResolver:
                                             if len(results) + len(hoster_hits) >= limit:
                                                 break
                     except Exception as pe:
-                        print(f"[{source['name']} post parse error]: {pe}")
+                        print(f"[{source['name']} post parse error]: {type(pe).__name__}: {pe}")
 
                     if is_multi_platform and plat_up and plat_up not in ("ALL", "RETRO"):
                         hit_meta = " ".join(
@@ -1941,7 +1941,7 @@ class MirrorResolver:
                     if len(results) >= limit:
                         break
         except Exception as exc:
-            print(f"[{source['name']} wp_hoster error]: {exc}")
+            print(f"[{source['name']} wp_hoster error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
 
@@ -2140,11 +2140,11 @@ class MirrorResolver:
                                     if len(results) >= limit:
                                         return results[:limit]
                             except Exception as ae:
-                                print(f"[{source['name']} ajax stream error]: {ae}")
+                                print(f"[{source['name']} ajax stream error]: {type(ae).__name__}: {ae}")
                     except Exception as ge:
-                        print(f"[{source['name']} item page error]: {ge}")
+                        print(f"[{source['name']} item page error]: {type(ge).__name__}: {ge}")
         except Exception as exc:
-            print(f"[{source['name']} wp_ajax_cdn error]: {exc}")
+            print(f"[{source['name']} wp_ajax_cdn error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
 
@@ -2250,7 +2250,7 @@ class MirrorResolver:
                         "match_score": m_score,
                     })
         except Exception as exc:
-            print(f"[{source['name']} slug_cdn error]: {exc}")
+            print(f"[{source['name']} slug_cdn error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
 
@@ -2349,9 +2349,9 @@ class MirrorResolver:
                                 "match_score": m_score,
                             })
                     except Exception as ge:
-                        print(f"[{source['name']} token resolve error]: {ge}")
+                        print(f"[{source['name']} token resolve error]: {type(ge).__name__}: {ge}")
         except Exception as exc:
-            print(f"[{source['name']} platform_listing_token error]: {exc}")
+            print(f"[{source['name']} platform_listing_token error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
 
@@ -2435,7 +2435,7 @@ class MirrorResolver:
                 scored_rows.sort(key=lambda item: -item[0])
                 results = [item[1] for item in scored_rows[:limit]]
         except Exception as exc:
-            print(f"[{source['name']} html_search error]: {exc}")
+            print(f"[{source['name']} html_search error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
 
@@ -2648,16 +2648,26 @@ class MirrorResolver:
         platform: Optional[str] = None,
         limit_per_source: int = 6,
         strict: bool = False,
+        per_source_timeout: float = 8.5,
     ) -> List[Dict[str, Any]]:
-        sources = [s for s in list_mirror_sources(enabled_only=True) if self._source_supports_platform(s, platform)]
+        sources = [
+            s for s in list_mirror_sources(enabled_only=True)
+            if s.get("adapter") != "directory_link" and self._source_supports_platform(s, platform)
+        ]
         if not sources:
             return []
 
-        tasks = [
-            self.scrape_source(src, query, platform=platform, limit=limit_per_source, strict=strict)
-            for src in sources
-        ]
-        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        async def _run_source(src: Dict[str, Any]) -> List[Dict[str, Any]]:
+            try:
+                return await asyncio.wait_for(
+                    self.scrape_source(src, query, platform=platform, limit=limit_per_source, strict=strict),
+                    timeout=per_source_timeout,
+                )
+            except (asyncio.TimeoutError, Exception) as exc:
+                print(f"[{src.get('name', src.get('id'))} search skipped]: {type(exc).__name__}")
+                return []
+
+        raw_results = await asyncio.gather(*[_run_source(src) for src in sources], return_exceptions=True)
 
         aggregated: List[Dict[str, Any]] = []
         for sublist in raw_results:
@@ -2714,11 +2724,27 @@ class MirrorResolver:
 
         rd_active = is_realdebrid_active()
         torrent_mode = get_torrent_mode()
+
+        async def _bounded_scrape(src: Dict[str, Any]) -> List[Dict[str, Any]]:
+            try:
+                return await asyncio.wait_for(
+                    self.scrape_source(src, query, platform=platform, limit=16 if rd_active else 12, strict=True),
+                    timeout=11.0,
+                )
+            except (asyncio.TimeoutError, Exception):
+                return []
+
+        async def _bounded_prov(prov: Any, lim: int) -> List[Dict[str, Any]]:
+            try:
+                return await asyncio.wait_for(prov.search(query, platform, limit=lim), timeout=10.0)
+            except (asyncio.TimeoutError, Exception):
+                return []
+
         tasks = []
         for src in sources:
             if src.get("adapter") == "directory_link":
                 continue
-            tasks.append(self.scrape_source(src, query, platform=platform, limit=16 if rd_active else 12, strict=True))
+            tasks.append(_bounded_scrape(src))
 
         try:
             from ..scrapers.providers.manager import get_active_provider_instances
@@ -2726,11 +2752,11 @@ class MirrorResolver:
                 if target_source_id and prov.provider_id != target_source_id:
                     continue
                 if prov.provider_type == "stremio_rd_addon":
-                    tasks.append(prov.search(query, platform, limit=12))
+                    tasks.append(_bounded_prov(prov, 12))
                 elif prov.provider_type in ("torznab", "torrent", "json_torrent_api", "rss_torrent_feed") and torrent_mode != "off":
-                    tasks.append(prov.search(query, platform, limit=10))
+                    tasks.append(_bounded_prov(prov, 10))
         except Exception as te:
-            print(f"[Provider search error]: {te}")
+            print(f"[Provider search error]: {type(te).__name__}: {te}")
 
         if not tasks:
             return []

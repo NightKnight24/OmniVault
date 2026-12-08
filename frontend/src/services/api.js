@@ -79,12 +79,23 @@ export async function fetchGames(params = {}, signal = undefined) {
   if (params.pageSize) query.set('page_size', params.pageSize);
   if (params.featured_only) query.set('featured_only', 'true');
   if (params.favorites_only) query.set('favorites_only', 'true');
+  if (params.available_only) query.set('available_only', 'true');
 
   const res = await apiFetch(`${API_BASE}/games?${query.toString()}`, {
     cache: 'no-store',
     signal,
   });
   if (!res.ok) throw new Error('Failed to fetch games');
+  return res.json();
+}
+
+export async function checkGamesAvailability(gameIds, force = false) {
+  const res = await apiFetch(`${API_BASE}/games/check-availability`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ game_ids: gameIds, force }),
+  });
+  if (!res.ok) throw new Error('Failed to check game download availability');
   return res.json();
 }
 

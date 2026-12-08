@@ -16,7 +16,7 @@ import {
   fetchGames, fetchPlatforms, fetchGenres, fetchCatalogFilters, fetchDownloads,
   fetchInstalledGames, startDownload, startBundleDownload, toggleFavorite, fetchFavoritesCount,
   fetchSetupStatus, importAndDownloadMirror, fetchMirrorSources, fetchProviders,
-  syncTheGamesDbPlatform, syncAllTheGamesDbPlatforms
+  syncTheGamesDbPlatform, syncAllTheGamesDbPlatforms, checkGamesAvailability
 } from './services/api';
 import { isSoundEnabled, setSoundEnabled, playVictorySound } from './utils/soundEffects';
 import { Radio, Download, Heart, RefreshCw } from 'lucide-react';
@@ -40,6 +40,9 @@ export default function App() {
   const [selectedPlayers, setSelectedPlayers] = useState('ALL');
   const [selectedEsrb, setSelectedEsrb] = useState('ALL');
   const [selectedDecade, setSelectedDecade] = useState('ALL');
+  const [availableOnly, setAvailableOnly] = useState(false);
+  const [checkingAvailabilityIds, setCheckingAvailabilityIds] = useState(() => new Set());
+  const [isCheckingPageAvailability, setIsCheckingPageAvailability] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [parsedSearchFilters, setParsedSearchFilters] = useState(null);
@@ -138,6 +141,7 @@ export default function App() {
           page: page,
           pageSize: pageSize,
           favorites_only: currentView === 'favorites',
+          available_only: availableOnly,
         },
         controller.signal
       );
@@ -168,6 +172,7 @@ export default function App() {
     page,
     pageSize,
     currentView,
+    availableOnly,
   ]);
 
   const loadPlatforms = useCallback(async () => {
@@ -307,6 +312,7 @@ export default function App() {
     setSelectedPlayers('ALL');
     setSelectedEsrb('ALL');
     setSelectedDecade('ALL');
+    setAvailableOnly(false);
     setSearchTerm('');
     setDebouncedSearch('');
     setParsedSearchFilters(null);
@@ -478,6 +484,54 @@ export default function App() {
     }
   };
 
+  const handleToggleAvailableOnly = (nextVal) => {
+    setAvailableOnly(Boolean(nextVal));
+    setPage(1);
+  };
+
+  const handleCheckPageAvailability = async () => {
+    if (isCheckingPageAvailability || !games || games.length === 0) return;
+    const unverifiedIds = games
+      .filter((g) => (g.download_status || 'unverified') === 'unverified')
+      .map((g) => g.id);
+    const targetIds = unverifiedIds.length > 0 ? unverifiedIds : games.map((g) => g.id);
+    if (targetIds.length === 0) return;
+
+    setIsCheckingPageAvailability(true);
+    setCheckingAvailabilityIds(new Set(targetIds));
+    try {
+      const res = await checkGamesAvailability(targetIds, unverifiedIds.length === 0);
+      const map = res?.results || {};
+      let foundCount = 0;
+      let missingCount = 0;
+      Object.values(map).forEach((entry) => {
+        if (entry?.download_status === 'available') foundCount += 1;
+        else if (entry?.download_status === 'unavailable') missingCount += 1;
+      });
+      setGames((prev) =>
+        prev.map((g) => {
+          const upd = map[g.id];
+          if (!upd) return g;
+          return {
+            ...g,
+            download_status: upd.download_status,
+            mirror_status: upd.mirror_status,
+            mirror_count: upd.mirror_count,
+            file_size_mb: typeof upd.file_size_mb === 'number' ? upd.file_size_mb : g.file_size_mb,
+          };
+        })
+      );
+      showNotification(
+        `Scanned ${targetIds.length} title${targetIds.length === 1 ? '' : 's'}: ${foundCount} with downloads, ${missingCount} unavailable.`
+      );
+    } catch (err) {
+      showNotification(`Availability scan failed: ${err.message}`, true);
+    } finally {
+      setIsCheckingPageAvailability(false);
+      setCheckingAvailabilityIds(new Set());
+    }
+  };
+
   const noFiltersActive =
     !searchTerm &&
     selectedFamily === 'ALL' &&
@@ -487,7 +541,8 @@ export default function App() {
     selectedPublisher === 'ALL' &&
     selectedPlayers === 'ALL' &&
     selectedEsrb === 'ALL' &&
-    selectedDecade === 'ALL';
+    selectedDecade === 'ALL' &&
+    !availableOnly;
 
   const featuredGame = games.find(g => g.is_featured === 1) || games[0];
   const currentModalDownload = selectedGame
@@ -627,6 +682,11 @@ export default function App() {
               isLoading={isLoadingGames}
               onSyncPlatform={handleQuickSyncPlatform}
               syncingPlatform={syncingPlatform}
+              availableOnly={availableOnly}
+              setAvailableOnly={handleToggleAvailableOnly}
+              onCheckPageAvailability={handleCheckPageAvailability}
+              isCheckingPageAvailability={isCheckingPageAvailability}
+              checkingAvailabilityIds={checkingAvailabilityIds}
               globalVaultTotal={globalVaultTotal}
               pagination={{
                 page: page,
@@ -749,6 +809,11 @@ export default function App() {
               onResetFilters={handleResetFilters}
               onRefreshView={handleRefreshCatalogView}
               isLoading={isLoadingGames}
+              availableOnly={availableOnly}
+              setAvailableOnly={handleToggleAvailableOnly}
+              onCheckPageAvailability={handleCheckPageAvailability}
+              isCheckingPageAvailability={isCheckingPageAvailability}
+              checkingAvailabilityIds={checkingAvailabilityIds}
               globalVaultTotal={favoritesCount}
               pagination={{
                 page: page,

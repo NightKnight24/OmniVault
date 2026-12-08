@@ -333,12 +333,25 @@ export default function GameDetailModal({
         if (list.length > 0) {
           setLiveMirror(list[0]);
         }
-        if (
-          typeof res?.file_size_mb === 'number' &&
-          Math.abs(res.file_size_mb - Number(game.file_size_mb || 0)) > 0.01 &&
-          onGameUpdated
-        ) {
-          onGameUpdated({ ...game, file_size_mb: res.file_size_mb });
+        if (onGameUpdated && res) {
+          const nextSize = typeof res.file_size_mb === 'number' ? res.file_size_mb : Number(game.file_size_mb || 0);
+          const nextStatus = res.download_status || game.download_status;
+          const nextMirrorStatus = res.mirror_status || game.mirror_status;
+          const nextMirrorCount = typeof res.mirror_count === 'number' ? res.mirror_count : Number(game.mirror_count || 0);
+          if (
+            Math.abs(nextSize - Number(game.file_size_mb || 0)) > 0.01 ||
+            nextStatus !== game.download_status ||
+            nextMirrorStatus !== game.mirror_status ||
+            nextMirrorCount !== Number(game.mirror_count || 0)
+          ) {
+            onGameUpdated({
+              ...game,
+              file_size_mb: nextSize,
+              download_status: nextStatus,
+              mirror_status: nextMirrorStatus,
+              mirror_count: nextMirrorCount,
+            });
+          }
         }
       })
       .catch(err => {

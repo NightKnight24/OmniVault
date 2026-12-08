@@ -20,26 +20,45 @@ async def search_online_sources_get(
 
 @router.post("/search")
 async def search_online_sources(payload: Dict[str, Any] = Body(...)):
+    from ..services.mirror_resolver import list_mirror_sources
+
     query = payload.get("query", "").strip()
     platform = payload.get("platform", "SNES")
-    
+
     if not query:
         raise HTTPException(status_code=400, detail="Search query is required")
-        
-    # Concurrently search both user-configured Torznab / Torrent feeds AND BYOS mirror sources
-    prov_task = search_all_providers(query, platform=platform, limit=12)
-    mirror_task = mirror_resolver.search_all_sources(query, platform=platform, limit_per_source=4)
-    
-    try:
-        prov_results, mirror_results = await asyncio.wait_for(
-            asyncio.gather(prov_task, mirror_task, return_exceptions=True),
-            timeout=8.0
-        )
-    except asyncio.TimeoutError:
-        prov_results, mirror_results = [], []
-    
+
+    enabled_byos = [
+        s for s in list_mirror_sources(enabled_only=True)
+        if s.get("adapter") != "directory_link" and mirror_resolver._source_supports_platform(s, platform)
+    ]
+    sources_queried = len(enabled_byos)
+
+    async def _run_prov():
+        try:
+            return await asyncio.wait_for(
+                search_all_providers(query, platform=platform, limit=12),
+                timeout=10.0,
+            )
+        except Exception:
+            return []
+
+    async def _run_mirrors():
+        try:
+            return await asyncio.wait_for(
+                mirror_resolver.search_all_sources(
+                    query, platform=platform, limit_per_source=4, per_source_timeout=8.5
+                ),
+                timeout=13.0,
+            )
+        except Exception:
+            return []
+
+    # Concurrently search both user-configured Torznab / Torrent feeds AND BYOS mirror sources independently
+    prov_results, mirror_results = await asyncio.gather(_run_prov(), _run_mirrors())
+
     combined_candidates: List[Dict[str, Any]] = []
-    
+
     # Prioritize dedicated mirror sites first for accurate console ROMs and direct PKG links
     if isinstance(mirror_results, list):
         for m in mirror_results:
@@ -49,26 +68,32 @@ async def search_online_sources(payload: Dict[str, Any] = Body(...)):
                 "platform": platform,
                 "platform_name": platform,
                 "source": m.get("source_name", "Direct Mirror"),
+                "source_id": m.get("source_id"),
+                "filename": m.get("filename"),
                 "direct_download_url": m.get("direct_url"),
                 "magnet_uri": None,
                 "torrent_url": None,
                 "file_size_mb": m.get("file_size_mb", 0.0),
                 "seeders": None,
                 "leechers": None,
+                "is_web_hoster": bool(m.get("is_web_hoster")),
+                "requires_realdebrid": bool(m.get("requires_realdebrid")),
+                "badge": m.get("badge"),
+                "quality": m.get("quality"),
                 "description": f"Retrieved from {m.get('source_name')} mirror.",
-                "year": None
+                "year": None,
             })
 
     if isinstance(prov_results, list):
         combined_candidates.extend(prov_results)
-            
+
     # 1G1R deduplication: merge mirrors into unique title representations
     seen_titles: Dict[str, Dict[str, Any]] = {}
     for item in combined_candidates:
         clean_key = re.sub(r"\(.*?\)|\[.*?\]", "", item.get("title", "")).strip().lower()
         if not clean_key:
             clean_key = item.get("title", "").strip().lower()
-            
+
         if clean_key not in seen_titles:
             seen_titles[clean_key] = item
         else:
@@ -77,13 +102,14 @@ async def search_online_sources(payload: Dict[str, Any] = Body(...)):
             if not curr.get("direct_download_url") and item.get("direct_download_url"):
                 curr["direct_download_url"] = item["direct_download_url"]
                 curr["source"] = f"{curr.get('source')} + {item.get('source')}"
+                curr["is_web_hoster"] = bool(item.get("is_web_hoster"))
             if not curr.get("magnet_uri") and item.get("magnet_uri"):
                 curr["magnet_uri"] = item["magnet_uri"]
             if (not curr.get("file_size_mb") or curr.get("file_size_mb") == 0) and item.get("file_size_mb"):
                 curr["file_size_mb"] = item["file_size_mb"]
 
     deduped_candidates = list(seen_titles.values())
-    
+
     # Enrich with metadata / box arts / trailer preview / Wikipedia synopses (top 6)
     enriched = []
     for idx, item in enumerate(deduped_candidates[:16]):
@@ -113,10 +139,16 @@ async def search_online_sources(payload: Dict[str, Any] = Body(...)):
             "seeders": item.get("seeders"),
             "leechers": item.get("leechers"),
             "rom_format": item.get("rom_format") or f".{platform.lower()}",
-            "source": item.get("source", "Preservation Archive")
+            "filename": item.get("filename"),
+            "source_id": item.get("source_id"),
+            "is_web_hoster": bool(item.get("is_web_hoster")),
+            "requires_realdebrid": bool(item.get("requires_realdebrid")),
+            "badge": item.get("badge"),
+            "quality": item.get("quality"),
+            "source": item.get("source", "Preservation Archive"),
         })
-        
-    return {"results": enriched}
+
+    return {"results": enriched, "byos_sources_queried": sources_queried}
 
 @router.post("/import")
 def import_game_to_vault(game: Dict[str, Any] = Body(...)):

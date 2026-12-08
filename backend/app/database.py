@@ -283,6 +283,9 @@ def ensure_games_extended_columns(conn: Optional[sqlite3.Connection] = None, for
             ("coop", "TEXT DEFAULT ''"),
             ("release_date", "TEXT DEFAULT ''"),
             ("alternates", "TEXT DEFAULT ''"),
+            ("mirror_status", "TEXT DEFAULT ''"),
+            ("mirror_count", "INTEGER DEFAULT 0"),
+            ("mirrors_checked_at", "TIMESTAMP DEFAULT NULL"),
         ]
         for col_name, col_def in migrations:
             if col_name not in cols:
@@ -303,6 +306,7 @@ def ensure_games_extended_columns(conn: Optional[sqlite3.Connection] = None, for
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_developer ON games(developer);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_publisher ON games(publisher);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_esrb ON games(esrb_rating);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_games_mirror_status ON games(mirror_status);")
 
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS game_genres (
@@ -437,4 +441,20 @@ def row_to_game_dict(row: sqlite3.Row) -> Dict[str, Any]:
     else:
         parsed_genres = []
     d["genres"] = parsed_genres
+    has_direct = bool(
+        str(d.get("direct_download_url") or "").strip()
+        or str(d.get("magnet_uri") or "").strip()
+    )
+    m_status = str(d.get("mirror_status") or "").strip().lower()
+    m_count = int(d.get("mirror_count") or 0)
+    if has_direct or (m_status == "available" and m_count > 0):
+        dl_status = "available"
+    elif m_status == "unavailable":
+        dl_status = "unavailable"
+    else:
+        dl_status = "unverified"
+    d["has_direct_download"] = has_direct
+    d["mirror_status"] = m_status
+    d["mirror_count"] = m_count
+    d["download_status"] = dl_status
     return d
