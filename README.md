@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/Systems-150%2B%20Platforms%20(inc.%20Switch%202%2C%20PS5%2C%20Xbox%20Series%20X%2C%20Win%20%26%20Mac)-purple?style=flat-square" alt="Systems" />
   <a href="https://github.com/NightKnight24/OmniVault/releases"><img src="https://img.shields.io/github/v/release/NightKnight24/OmniVault?label=Release&style=flat-square&color=emerald" alt="Release" /></a>
   <a href="https://github.com/NightKnight24/homebrew-omnivault"><img src="https://img.shields.io/badge/Homebrew-Tap-FBB040?style=flat-square&logo=homebrew&logoColor=black" alt="Homebrew Tap" /></a>
-  <a href="https://github.com/NightKnight24/OmniVault/pkgs/container/omnivault"><img src="https://img.shields.io/badge/GHCR-Docker%202.2.8-2496ED?style=flat-square&logo=docker&logoColor=white" alt="GHCR Package" /></a>
+  <a href="https://github.com/NightKnight24/OmniVault/pkgs/container/omnivault"><img src="https://img.shields.io/badge/GHCR-Docker%202.2.9-2496ED?style=flat-square&logo=docker&logoColor=white" alt="GHCR Package" /></a>
   <img src="https://img.shields.io/badge/Architecture-100%25%20BYOS-emerald?style=flat-square" alt="BYOS" />
   <img src="https://img.shields.io/badge/License-MIT-emerald?style=flat-square" alt="License" />
 </p>
@@ -32,7 +32,7 @@
 - **Real-Debrid High-Speed Unlock (BYOT)**: Validates your token on save and dynamically unlocks all **280+ supported file hosters** and cached BitTorrent magnets over HTTPS, excluding video/social sites.
 - **Sequential 1-at-a-Time Download Queue & Utilities**: Built-in HTTP direct downloader and `aria2c` BitTorrent worker executing strictly **1 download at a time** (reorder up/down/top, pause/resume queue, clear history), isolated per-title extraction for Windows/macOS/PS5, `CRC32`/`SHA1`/`MD5` checksum verification, lossless `.chd` / `.rvz` compression, and `.m3u` multi-disc playlist builder.
 
-- **Resilient BYOS Multi-Source Scraping & Pre-Click Availability Badges (`v2.2.8`)**: Replaces the shared all-or-nothing scraper timeout with per-source isolation so slow or unreachable BYOS sites never cancel working ones, persists download availability (`download_status`: `available`/`unavailable`/`unverified`) in SQLite, shows clear mirror status badges right on catalog cards, and adds **`Downloadable Only`** + **`Check Page Downloads`** toolbar controls.
+- **Resilient BYOS Multi-Source Scraping & Pre-Click Availability Badges (`v2.2.9`)**: Replaces the shared all-or-nothing scraper timeout with per-source isolation (`8.5s` per source, `24s` batch check guard preserving `unverified` on transient timeouts) so slow or unreachable BYOS sites never cancel working ones, persists download availability (`download_status`: `available`/`unavailable`/`unverified`) in SQLite, shows clear mirror status badges right on catalog cards, and adds **`Downloadable Only`** + **`Check Page Downloads`** toolbar controls.
 - **Strict Download Completeness, Resume & Container Integrity (`v2.2.7`)**: Fixes HTTP `200`-vs-`206` `.part` resume corruption and mirror-failover `.part` cross-contamination, automatically Range-reconnects on silent premature EOF for both local downloads and cloud streams, rejects disguised HTML/error payloads and truncated streams before saving, auto-detects misnamed `PK`/`Rar!`/`7z` archives, enforces strict container/ROM header validation (`.zip`, `.rar`, `.7z`, `.nsp`/`.nsz` `PFS0`, `.xci` `HEAD`, `.chd`, `.rvz`, `.pkg`), fails cleanly on corrupt archives, and adds `--check-integrity=true` + `.aria2` remnant checks for BitTorrent transfers.
 - **Accurate Mirror Size & Free Web Hoster Support (`v2.2.6`)**: Automatically clears stale cross-platform cached sizes when zero mirrors match, hides misleading CDN size banners for catalog-only titles until a real mirror resolves, distinguishes unsupported Real-Debrid hosters from dead links, and surfaces free Switch 2 web hosters (`buzzheavier.com`, `vikingfile.com`, `akirabox.com`, etc.) with 1-click browser open buttons.
 - **Switch 2 Scraper Precision & Inner-Archive Validation (`v2.2.5`)**: Recognizes `NS2`/`NSW2` tokens, prioritizes explicit Switch 2 indicators over parent Switch breadcrumbs/site taglines, allows Switch 2 exclusives cleanly on Switch-family sources without leaking Switch 1 versions for cross-gen titles, plus strict `.zip`/`.rar`/`.7z` inner member validation and remote byte-range peeking before cloud streaming.
@@ -49,7 +49,7 @@ brew install --cask omnivault
 
 ### Option B: Download Pre-compiled App (Zero Setup)
 Download the standalone native macOS Apple Silicon app from **[GitHub Releases](https://github.com/NightKnight24/OmniVault/releases/latest)**:
-1. Download **`OmniVault-v2.2.8-macOS-arm64.zip`**.
+1. Download **`OmniVault-v2.2.9-macOS-arm64.zip`**.
 2. Unzip and drag `OmniVault.app` into `/Applications` (or `/Volumes/ROMS`).
 3. Double-click to launch!
 

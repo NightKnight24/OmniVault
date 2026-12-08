@@ -971,14 +971,23 @@ async def check_games_availability(payload: Dict[str, Any] = Body(...)):
             gid = r["id"]
             title = r["title"]
             plat = r["platform"]
+            existing_status = str(r["mirror_status"] or "").strip().lower()
+            existing_count = int(r["mirror_count"] or 0)
+            cur_sz = float(r["file_size_mb"] or 0.0)
+            timed_out = False
             async with sem:
                 try:
                     mirrors = await asyncio.wait_for(
                         mirror_resolver.get_rom_mirrors(title, plat),
-                        timeout=12.0,
+                        timeout=24.0,
                     )
-                except Exception:
+                except (asyncio.TimeoutError, Exception):
+                    timed_out = True
                     mirrors = []
+
+            if timed_out and not has_valid_cat:
+                dl_stat = existing_status if existing_status in ("available", "unavailable") else "unverified"
+                return gid, dl_stat, existing_status, existing_count, cur_sz, False
 
             count = len(mirrors) + (1 if (has_valid_cat and not mirrors) else 0)
             m_stat = "available" if count > 0 else "unavailable"
@@ -986,24 +995,24 @@ async def check_games_availability(payload: Dict[str, Any] = Body(...)):
                 (float(m.get("file_size_mb") or 0.0) for m in mirrors if float(m.get("file_size_mb") or 0.0) > 0),
                 0.0,
             )
-            cur_sz = float(r["file_size_mb"] or 0.0)
             new_sz = best_sz if best_sz > 0 else (0.0 if (count == 0 and not has_valid_cat) else cur_sz)
-            return gid, m_stat, count, new_sz
+            return gid, m_stat, m_stat, count, new_sz, True
 
         checked_items = await asyncio.gather(*[_probe_row(rt) for rt in to_check])
         conn = get_db_connection()
         cursor = conn.cursor()
-        for gid, m_stat, count, new_sz in checked_items:
-            cursor.execute(
-                """
-                UPDATE games
-                SET mirror_status = ?, mirror_count = ?, file_size_mb = ?, mirrors_checked_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (m_stat, count, new_sz, gid),
-            )
+        for gid, dl_stat, m_stat, count, new_sz, should_persist in checked_items:
+            if should_persist:
+                cursor.execute(
+                    """
+                    UPDATE games
+                    SET mirror_status = ?, mirror_count = ?, file_size_mb = ?, mirrors_checked_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (m_stat, count, new_sz, gid),
+                )
             results[gid] = {
-                "download_status": m_stat,
+                "download_status": dl_stat,
                 "mirror_status": m_stat,
                 "mirror_count": count,
                 "file_size_mb": new_sz,

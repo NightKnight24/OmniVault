@@ -1710,6 +1710,32 @@ class SecurityAndCoreTests(unittest.TestCase):
                 only_games = r_only.json()["games"]
                 self.assertEqual([g["id"] for g in only_games], ["sw2-avail"])
                 self.assertEqual(only_games[0]["mirror_count"], 1)
+
+            # Timeout during check-availability preserves unverified (does NOT falsely mark unavailable)
+            conn2 = sqlite3.connect(tmp_db)
+            conn2.execute(
+                "INSERT INTO games (id, title, slug, platform, platform_name, genre, rom_format) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("sw2-to", "Timeout Game", "sw2-to", "Switch2", "Nintendo Switch 2", "RPG", "nsp"),
+            )
+            conn2.commit()
+            conn2.close()
+
+            async def _timeout_get_mirrors(title, platform, source_id=None):
+                raise asyncio.TimeoutError()
+
+            with (
+                patch.object(db_mod, "DB_PATH", Path(tmp_db)),
+                patch("app.routers.games.get_db_connection", side_effect=_open_tmp),
+                patch.object(mirror_resolver, "get_rom_mirrors", side_effect=_timeout_get_mirrors),
+            ):
+                client = TestClient(app)
+                r_to = client.post(
+                    "/api/games/check-availability",
+                    headers=AUTH_HEADERS,
+                    json={"game_ids": ["sw2-to"]},
+                )
+                self.assertEqual(r_to.status_code, 200)
+                self.assertEqual(r_to.json()["results"]["sw2-to"]["download_status"], "unverified")
         finally:
             db_mod.DB_PATH = old_db_path
             db_mod._EXTENDED_SCHEMA_READY_PATH = None

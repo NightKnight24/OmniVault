@@ -2729,14 +2729,14 @@ class MirrorResolver:
             try:
                 return await asyncio.wait_for(
                     self.scrape_source(src, query, platform=platform, limit=16 if rd_active else 12, strict=True),
-                    timeout=11.0,
+                    timeout=8.5,
                 )
             except (asyncio.TimeoutError, Exception):
                 return []
 
         async def _bounded_prov(prov: Any, lim: int) -> List[Dict[str, Any]]:
             try:
-                return await asyncio.wait_for(prov.search(query, platform, limit=lim), timeout=10.0)
+                return await asyncio.wait_for(prov.search(query, platform, limit=lim), timeout=8.0)
             except (asyncio.TimeoutError, Exception):
                 return []
 
