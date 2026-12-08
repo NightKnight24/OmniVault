@@ -43,6 +43,7 @@ export default function App() {
   const [availableOnly, setAvailableOnly] = useState(false);
   const [checkingAvailabilityIds, setCheckingAvailabilityIds] = useState(() => new Set());
   const [isCheckingPageAvailability, setIsCheckingPageAvailability] = useState(false);
+  const [availabilityScanProgress, setAvailabilityScanProgress] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [parsedSearchFilters, setParsedSearchFilters] = useState(null);
@@ -495,40 +496,69 @@ export default function App() {
       .filter((g) => (g.download_status || 'unverified') === 'unverified')
       .map((g) => g.id);
     const targetIds = unverifiedIds.length > 0 ? unverifiedIds : games.map((g) => g.id);
+    const forceRecheck = unverifiedIds.length === 0;
     if (targetIds.length === 0) return;
 
+    const BATCH_SIZE = 4;
     setIsCheckingPageAvailability(true);
     setCheckingAvailabilityIds(new Set(targetIds));
+    setAvailabilityScanProgress({ done: 0, total: targetIds.length });
+
+    let foundCount = 0;
+    let missingCount = 0;
+    let failedBatches = 0;
+    const totalBatches = Math.ceil(targetIds.length / BATCH_SIZE);
+
     try {
-      const res = await checkGamesAvailability(targetIds, unverifiedIds.length === 0);
-      const map = res?.results || {};
-      let foundCount = 0;
-      let missingCount = 0;
-      Object.values(map).forEach((entry) => {
-        if (entry?.download_status === 'available') foundCount += 1;
-        else if (entry?.download_status === 'unavailable') missingCount += 1;
-      });
-      setGames((prev) =>
-        prev.map((g) => {
-          const upd = map[g.id];
-          if (!upd) return g;
-          return {
-            ...g,
-            download_status: upd.download_status,
-            mirror_status: upd.mirror_status,
-            mirror_count: upd.mirror_count,
-            file_size_mb: typeof upd.file_size_mb === 'number' ? upd.file_size_mb : g.file_size_mb,
-          };
-        })
-      );
-      showNotification(
-        `Scanned ${targetIds.length} title${targetIds.length === 1 ? '' : 's'}: ${foundCount} with downloads, ${missingCount} unavailable.`
-      );
-    } catch (err) {
-      showNotification(`Availability scan failed: ${err.message}`, true);
+      for (let i = 0; i < targetIds.length; i += BATCH_SIZE) {
+        const batch = targetIds.slice(i, i + BATCH_SIZE);
+        try {
+          const res = await checkGamesAvailability(batch, forceRecheck);
+          const map = res?.results || {};
+          Object.values(map).forEach((entry) => {
+            if (entry?.download_status === 'available') foundCount += 1;
+            else if (entry?.download_status === 'unavailable') missingCount += 1;
+          });
+          setGames((prev) =>
+            prev.map((g) => {
+              const upd = map[g.id];
+              if (!upd) return g;
+              return {
+                ...g,
+                download_status: upd.download_status,
+                mirror_status: upd.mirror_status,
+                mirror_count: upd.mirror_count,
+                file_size_mb: typeof upd.file_size_mb === 'number' ? upd.file_size_mb : g.file_size_mb,
+              };
+            })
+          );
+        } catch {
+          failedBatches += 1;
+        } finally {
+          setCheckingAvailabilityIds((prev) => {
+            const next = new Set(prev);
+            batch.forEach((id) => next.delete(id));
+            return next;
+          });
+          setAvailabilityScanProgress({
+            done: Math.min(i + batch.length, targetIds.length),
+            total: targetIds.length,
+          });
+        }
+      }
+
+      if (failedBatches === totalBatches) {
+        showNotification('Availability scan failed: BYOS sources timed out or did not respond.', true);
+      } else {
+        const warnNote = failedBatches > 0 ? ` (${failedBatches} batch timed out — click again to retry remaining)` : '';
+        showNotification(
+          `Scanned ${targetIds.length} title${targetIds.length === 1 ? '' : 's'}: ${foundCount} with downloads, ${missingCount} unavailable.${warnNote}`
+        );
+      }
     } finally {
       setIsCheckingPageAvailability(false);
       setCheckingAvailabilityIds(new Set());
+      setAvailabilityScanProgress(null);
     }
   };
 
@@ -686,6 +716,7 @@ export default function App() {
               setAvailableOnly={handleToggleAvailableOnly}
               onCheckPageAvailability={handleCheckPageAvailability}
               isCheckingPageAvailability={isCheckingPageAvailability}
+              availabilityScanProgress={availabilityScanProgress}
               checkingAvailabilityIds={checkingAvailabilityIds}
               globalVaultTotal={globalVaultTotal}
               pagination={{
@@ -813,6 +844,7 @@ export default function App() {
               setAvailableOnly={handleToggleAvailableOnly}
               onCheckPageAvailability={handleCheckPageAvailability}
               isCheckingPageAvailability={isCheckingPageAvailability}
+              availabilityScanProgress={availabilityScanProgress}
               checkingAvailabilityIds={checkingAvailabilityIds}
               globalVaultTotal={favoritesCount}
               pagination={{

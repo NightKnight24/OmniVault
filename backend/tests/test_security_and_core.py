@@ -1736,6 +1736,32 @@ class SecurityAndCoreTests(unittest.TestCase):
                 )
                 self.assertEqual(r_to.status_code, 200)
                 self.assertEqual(r_to.json()["results"]["sw2-to"]["download_status"], "unverified")
+
+            # 4. Source cooldown circuit breaker skips failing ConnectError sources until cleared by success
+            from app.services import mirror_resolver as mr_mod
+            try:
+                mr_mod._record_source_failure("dead-src", httpx.ConnectError("refused"))
+                self.assertTrue(mr_mod._is_source_in_cooldown("dead-src"))
+                called_ids = []
+
+                async def _spy_scrape(src, query, platform=None, limit=10, strict=False):
+                    called_ids.append(src["id"])
+                    return []
+
+                with (
+                    patch("app.services.mirror_resolver.list_mirror_sources", return_value=[
+                        {"id": "dead-src", "name": "Dead", "url": "https://dead.example", "adapter": "wp_hoster", "platforms": ["SNES"]},
+                        {"id": "live-src", "name": "Live", "url": "https://live.example", "adapter": "wp_hoster", "platforms": ["SNES"]},
+                    ]),
+                    patch.object(mirror_resolver, "scrape_source", side_effect=_spy_scrape),
+                ):
+                    asyncio.run(mirror_resolver.search_all_sources("Chrono Trigger", platform="SNES"))
+                self.assertEqual(called_ids, ["live-src"])
+                mr_mod._record_source_success("dead-src")
+                self.assertFalse(mr_mod._is_source_in_cooldown("dead-src"))
+            finally:
+                mr_mod._SOURCE_COOLDOWN_UNTIL.clear()
+                mr_mod._SOURCE_CONSEC_TIMEOUTS.clear()
         finally:
             db_mod.DB_PATH = old_db_path
             db_mod._EXTENDED_SCHEMA_READY_PATH = None

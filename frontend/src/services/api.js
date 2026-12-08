@@ -94,7 +94,7 @@ export async function checkGamesAvailability(gameIds, force = false) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ game_ids: gameIds, force }),
-  });
+  }, 60000);
   if (!res.ok) throw new Error('Failed to check game download availability');
   return res.json();
 }

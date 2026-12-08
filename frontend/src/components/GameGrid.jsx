@@ -30,6 +30,7 @@ export default function GameGrid({
   setAvailableOnly,
   onCheckPageAvailability,
   isCheckingPageAvailability = false,
+  availabilityScanProgress = null,
   checkingAvailabilityIds,
   globalVaultTotal = 0,
   pagination,
@@ -175,7 +176,13 @@ export default function GameGrid({
               ) : (
                 <Search className="w-3.5 h-3.5 text-cyan-400" />
               )}
-              <span>{isCheckingPageAvailability ? 'Scanning Page...' : 'Check Page Downloads'}</span>
+              <span>
+                {isCheckingPageAvailability
+                  ? availabilityScanProgress && availabilityScanProgress.total > 0
+                    ? `Scanning ${availabilityScanProgress.done}/${availabilityScanProgress.total}...`
+                    : 'Scanning Page...'
+                  : 'Check Page Downloads'}
+              </span>
             </button>
           )}
 

@@ -26,6 +26,39 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
+_SOURCE_COOLDOWN_UNTIL: Dict[str, float] = {}
+_SOURCE_CONSEC_TIMEOUTS: Dict[str, int] = {}
+_SOURCE_COOLDOWN_TTL = 180.0
+
+
+def _is_source_in_cooldown(source_id: str) -> bool:
+    until = _SOURCE_COOLDOWN_UNTIL.get(source_id or "")
+    if until is None:
+        return False
+    if time.monotonic() < until:
+        return True
+    _SOURCE_COOLDOWN_UNTIL.pop(source_id, None)
+    return False
+
+
+def _record_source_success(source_id: str) -> None:
+    if not source_id:
+        return
+    _SOURCE_CONSEC_TIMEOUTS.pop(source_id, None)
+    _SOURCE_COOLDOWN_UNTIL.pop(source_id, None)
+
+
+def _record_source_failure(source_id: str, exc: BaseException) -> None:
+    if not source_id:
+        return
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        _SOURCE_COOLDOWN_UNTIL[source_id] = time.monotonic() + _SOURCE_COOLDOWN_TTL
+    elif isinstance(exc, (httpx.ReadTimeout, httpx.ReadError, asyncio.TimeoutError)):
+        cnt = _SOURCE_CONSEC_TIMEOUTS.get(source_id, 0) + 1
+        _SOURCE_CONSEC_TIMEOUTS[source_id] = cnt
+        if cnt >= 2:
+            _SOURCE_COOLDOWN_UNTIL[source_id] = time.monotonic() + _SOURCE_COOLDOWN_TTL
+
 SUPPORTED_ADAPTERS = (
     "archive_org",
     "wp_hoster",
@@ -225,6 +258,7 @@ def add_or_update_mirror_source(payload: Dict[str, Any]) -> Dict[str, Any]:
     cursor.execute("SELECT * FROM custom_mirror_sources WHERE id = ?", (source_id,))
     saved = cursor.fetchone()
     conn.close()
+    _record_source_success(source_id)
     return _row_to_source_dict(saved)
 
 
@@ -250,6 +284,7 @@ def toggle_mirror_source(source_id: str) -> Optional[bool]:
     cursor.execute("UPDATE custom_mirror_sources SET is_enabled = ? WHERE id = ?", (new_state, source_id))
     conn.commit()
     conn.close()
+    _record_source_success(source_id)
     return bool(new_state)
 
 
@@ -1710,6 +1745,8 @@ class MirrorResolver:
                     return collected
 
                 resp = await client.get(search_url)
+                if resp.status_code < 500:
+                    _record_source_success(source["id"])
                 scored_candidates: List[Tuple[float, int, str, str, str, str]] = []
                 if resp.status_code == 200:
                     scored_candidates = _collect_scored_candidates(BeautifulSoup(resp.text, "html.parser"))
@@ -1941,6 +1978,7 @@ class MirrorResolver:
                     if len(results) >= limit:
                         break
         except Exception as exc:
+            _record_source_failure(source["id"], exc)
             print(f"[{source['name']} wp_hoster error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
@@ -1987,7 +2025,10 @@ class MirrorResolver:
             async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers=browser_headers) as client:
                 resp = await client.get(search_url)
                 if resp.status_code != 200:
+                    if resp.status_code < 500:
+                        _record_source_success(source["id"])
                     return results
+                _record_source_success(source["id"])
 
                 soup = BeautifulSoup(resp.text, "html.parser")
                 links = soup.find_all("a", href=True)
@@ -2144,6 +2185,7 @@ class MirrorResolver:
                     except Exception as ge:
                         print(f"[{source['name']} item page error]: {type(ge).__name__}: {ge}")
         except Exception as exc:
+            _record_source_failure(source["id"], exc)
             print(f"[{source['name']} wp_ajax_cdn error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
@@ -2181,7 +2223,10 @@ class MirrorResolver:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
                 resp = await client.get(search_url)
                 if resp.status_code != 200:
+                    if resp.status_code < 500:
+                        _record_source_success(source["id"])
                     return results
+                _record_source_success(source["id"])
 
                 soup = BeautifulSoup(resp.text, "html.parser")
                 candidates: List[Tuple[float, str, str, str]] = []
@@ -2250,6 +2295,7 @@ class MirrorResolver:
                         "match_score": m_score,
                     })
         except Exception as exc:
+            _record_source_failure(source["id"], exc)
             print(f"[{source['name']} slug_cdn error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
@@ -2290,7 +2336,10 @@ class MirrorResolver:
             async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
                 resp = await client.get(listing_url)
                 if resp.status_code != 200:
+                    if resp.status_code < 500:
+                        _record_source_success(source["id"])
                     return results
+                _record_source_success(source["id"])
 
                 soup = BeautifulSoup(resp.text, "html.parser")
                 game_links = soup.find_all("a", href=re.compile(rf"^{re.escape(game_href_prefix)}"))
@@ -2351,6 +2400,7 @@ class MirrorResolver:
                     except Exception as ge:
                         print(f"[{source['name']} token resolve error]: {type(ge).__name__}: {ge}")
         except Exception as exc:
+            _record_source_failure(source["id"], exc)
             print(f"[{source['name']} platform_listing_token error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
@@ -2387,7 +2437,10 @@ class MirrorResolver:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
                 resp = await client.get(search_url)
                 if resp.status_code != 200:
+                    if resp.status_code < 500:
+                        _record_source_success(source["id"])
                     return results
+                _record_source_success(source["id"])
 
                 soup = BeautifulSoup(resp.text, "html.parser")
                 seen_urls = set()
@@ -2435,6 +2488,7 @@ class MirrorResolver:
                 scored_rows.sort(key=lambda item: -item[0])
                 results = [item[1] for item in scored_rows[:limit]]
         except Exception as exc:
+            _record_source_failure(source["id"], exc)
             print(f"[{source['name']} html_search error]: {type(exc).__name__}: {exc}")
 
         return results[:limit]
@@ -2652,18 +2706,24 @@ class MirrorResolver:
     ) -> List[Dict[str, Any]]:
         sources = [
             s for s in list_mirror_sources(enabled_only=True)
-            if s.get("adapter") != "directory_link" and self._source_supports_platform(s, platform)
+            if s.get("adapter") != "directory_link"
+            and not _is_source_in_cooldown(s.get("id", ""))
+            and self._source_supports_platform(s, platform)
         ]
         if not sources:
             return []
 
         async def _run_source(src: Dict[str, Any]) -> List[Dict[str, Any]]:
             try:
-                return await asyncio.wait_for(
+                res = await asyncio.wait_for(
                     self.scrape_source(src, query, platform=platform, limit=limit_per_source, strict=strict),
                     timeout=per_source_timeout,
                 )
+                if res:
+                    _record_source_success(src.get("id", ""))
+                return res
             except (asyncio.TimeoutError, Exception) as exc:
+                _record_source_failure(src.get("id", ""), exc)
                 print(f"[{src.get('name', src.get('id'))} search skipped]: {type(exc).__name__}")
                 return []
 
@@ -2727,11 +2787,15 @@ class MirrorResolver:
 
         async def _bounded_scrape(src: Dict[str, Any]) -> List[Dict[str, Any]]:
             try:
-                return await asyncio.wait_for(
+                res = await asyncio.wait_for(
                     self.scrape_source(src, query, platform=platform, limit=16 if rd_active else 12, strict=True),
                     timeout=8.5,
                 )
-            except (asyncio.TimeoutError, Exception):
+                if res:
+                    _record_source_success(src.get("id", ""))
+                return res
+            except (asyncio.TimeoutError, Exception) as exc:
+                _record_source_failure(src.get("id", ""), exc)
                 return []
 
         async def _bounded_prov(prov: Any, lim: int) -> List[Dict[str, Any]]:
@@ -2743,6 +2807,8 @@ class MirrorResolver:
         tasks = []
         for src in sources:
             if src.get("adapter") == "directory_link":
+                continue
+            if not target_source_id and _is_source_in_cooldown(src.get("id", "")):
                 continue
             tasks.append(_bounded_scrape(src))
 
